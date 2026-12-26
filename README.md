@@ -43,7 +43,7 @@ The popover reports missing `ddcutil`, `/dev/i2c-*` permission problems, a missi
 
 US units ignore a direct jump into a specific 2-way split unless the panel is already in 2-way PBP, so the controller sends `0x01` first, then `0x03` / `0x04` / `0x05`. That includes Single, PIP, 3PBP, and unknown starting layouts. Layout `0x02` is rejected: it blanks the screen on `LS57CG952NNXZA`.
 
-`g95nc-ctl` holds an exclusive lock for the whole invocation so Hyprland keybinds and the bar plugin never interleave DDC/CI writes. After a layout or input change the DisplayPort link may drop briefly; a successful write still returns success, with `pending: true` if the panel has not reappeared yet.
+`g95nc-ctl` holds an exclusive lock for the whole invocation so Hyprland keybinds and the bar plugin never interleave DDC/CI writes. The lock wait is bounded (`G95NC_LOCK_TIMEOUT`, default 9 seconds) and returns a busy error instead of hanging. After a layout or input change the DisplayPort link may drop briefly; a successful write still returns success, with `pending: true` if the panel has not reappeared yet. `getvcp E3` status markers (`0x10xx` in 2-way, `0xC0xx` in 3PBP) are not treated as pane sources; the plugin falls back to the last inputs it wrote.
 
 ## CLI
 
@@ -63,7 +63,7 @@ g95nc-ctl lighting color 24
 g95nc-ctl diagnose
 ```
 
-Bus and binary overrides: `--bus <N>`, `--ddcutil <path>`, `G95NC_BUS`, `G95NC_DDCUTIL`. `--bus` is checked against `ddcutil detect`; if that bus is not a Samsung G95NC the command stops unless you also pass `--force`. Optional config: `~/.config/omarchy/g95nc.json` with `{ "bus": 7 }`. The popover writes the same file when you save a bus override. Lock path defaults to `$XDG_RUNTIME_DIR/g95nc.lock` and can be overridden with `G95NC_LOCK_FILE`.
+Bus and binary overrides: `--bus <N>`, `--ddcutil <path>`, `G95NC_BUS`, `G95NC_DDCUTIL`. `--bus` is checked against `ddcutil detect`; if that bus is not a Samsung G95NC the command stops unless you also pass `--force`. Optional config: `~/.config/omarchy/g95nc.json` with `{ "bus": 7 }`. The popover writes the same file when you save a bus override. Lock path defaults to `$XDG_RUNTIME_DIR/g95nc.lock` and can be overridden with `G95NC_LOCK_FILE`. Lock wait defaults to 9 seconds and can be overridden with `G95NC_LOCK_TIMEOUT`.
 
 ## Hyprland keybinds
 

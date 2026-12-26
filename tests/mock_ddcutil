@@ -194,13 +194,13 @@ def packed_e3(state: dict) -> int:
     left = int(state.get("left") or 0)
     middle = int(state.get("middle") or 0)
     right = int(state.get("right") or 0)
+    # Real getvcp E3 returns status markers, not a packed left/right pair:
+    # high byte 0x10 in 2-way / PIP, 0xC0 in 3PBP. Low bytes are not a
+    # reliable per-pane source map, so tests must not treat 0x10xx as Left=DP.
     if layout in {0x06, 0x07, 0x08, 0x09}:
-        # 3PBP packed status cannot carry three DP-capable sources in 16 bits.
-        # Keep last-write command form so middle remains readable in tests.
-        last = int(state.get("e3") or 0)
-        if ((last >> 8) & 0xFF) in {0x00, 0x01, 0x02}:
-            return last
         return (0xC0 << 8) | (middle & 0xFF)
+    if layout in {0x01, 0x03, 0x04, 0x05, 0x10}:
+        return (0x10 << 8) | (right & 0xFF)
     return ((left & 0xFF) << 8) | (right & 0xFF)
 
 

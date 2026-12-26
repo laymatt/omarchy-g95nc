@@ -28,6 +28,7 @@ Item {
   property string pendingAction: ""
   property string lastTwoWay: ""
   property var status: null
+  property var lastPaneSources: ({})
   property var diagnostics: null
   property string layoutFamily: "unknown"
   property string layoutLabel: "G95NC"
@@ -63,12 +64,6 @@ Item {
     })
   }
 
-  function persistTwoWay(id) {
-    if (!id) return
-    lastTwoWay = String(id)
-    enqueue(["config", "--set-two-way", String(id), "--json"], function() {})
-  }
-
   function ctlArgs(extra) {
     var args = [root.ctl]
     if (root.bus > 0) {
@@ -93,8 +88,16 @@ Item {
     finishing = false
     runner.command = root.ctlArgs(current.args)
     runner.running = true
+    watchdog.interval = root.watchdogMs(current.args)
     watchdog.restart()
     startWatch.restart()
+  }
+
+  function watchdogMs(args) {
+    var cmd = args && args.length ? String(args[0]) : ""
+    if (cmd === "layout" || cmd === "pane-input" || cmd === "input") return 35000
+    if (cmd === "status" || cmd === "detect" || cmd === "diagnose" || cmd === "config") return 30000
+    return 32000
   }
 
   function finishJob(code, out, err) {
@@ -132,7 +135,6 @@ Item {
   function applyStatus(code, out) {
     try {
       var parsed = JSON.parse(out)
-      root.status = parsed
       if (parsed.ok === false && parsed.error) {
         root.lastError = String(parsed.error)
         root.ready = false
@@ -145,6 +147,8 @@ Item {
       root.layoutLabel = String(layout.label || "G95NC")
       root.barGlyph = glyphFor(root.layoutFamily)
       if (parsed.diagnostics) root.diagnostics = parsed.diagnostics
+      parsed.paneSources = root.mergePaneSources(parsed.paneSources)
+      root.status = parsed
       if (parsed.lastTwoWay) root.lastTwoWay = String(parsed.lastTwoWay)
       if (layout.command === 0x03) root.lastTwoWay = "5050"
       else if (layout.command === 0x04) root.lastTwoWay = "219"
@@ -155,6 +159,43 @@ Item {
       root.ready = false
       root.pendingAction = ""
     }
+  }
+
+  function mergePaneSources(panes) {
+    var merged = panes || ({ left: null, middle: null, right: null, labels: ({}) })
+    var stored = root.lastPaneSources || ({})
+    var labels = { 0x00: "HDMI 1", 0x01: "HDMI 2", 0x02: "HDMI 3", 0x10: "DisplayPort" }
+    var nextLabels = merged.labels || ({})
+    var panesOut = {
+      raw: merged.raw,
+      left: merged.left,
+      middle: merged.middle,
+      right: merged.right,
+      labels: nextLabels
+    }
+    var names = ["left", "middle", "right"]
+    for (var i = 0; i < names.length; i++) {
+      var pane = names[i]
+      if ((panesOut[pane] === null || panesOut[pane] === undefined) && stored[pane] !== undefined && stored[pane] !== null)
+        panesOut[pane] = stored[pane]
+    }
+    panesOut.labels = ({})
+    for (var j = 0; j < names.length; j++) {
+      var key = names[j]
+      if (panesOut[key] !== null && panesOut[key] !== undefined && labels[panesOut[key]])
+        panesOut.labels[key] = labels[panesOut[key]]
+    }
+    return panesOut
+  }
+
+  function rememberPaneSource(pane, source) {
+    var next = ({})
+    var current = root.lastPaneSources || ({})
+    next.left = current.left
+    next.middle = current.middle
+    next.right = current.right
+    next[String(pane)] = source
+    root.lastPaneSources = next
   }
 
   function glyphFor(family) {
@@ -184,11 +225,14 @@ Item {
   }
 
   function setLayout(name) {
-    if (name === "5050" || name === "219" || name === "uneven" || name === "pbp")
-      lastTwoWay = String(name)
     mutate(["layout", String(name), "--json"])
   }
-  function setPaneInput(pane, source) { mutate(["pane-input", String(pane), String(source), "--json"]) }
+  function setPaneInput(pane, source) {
+    var raw = { dp: 0x10, hdmi1: 0x00, hdmi2: 0x01, hdmi3: 0x02 }[String(source)]
+    mutate(["pane-input", String(pane), String(source), "--json"], function() {
+      if (raw !== undefined) root.rememberPaneSource(pane, raw)
+    })
+  }
   function setInput(source) { mutate(["input", String(source), "--json"]) }
   function setAudio(pane) { mutate(["audio", String(pane), "--json"]) }
   function setLightPower(value) { mutate(["lighting", "power", String(value), "--json"]) }
@@ -197,7 +241,7 @@ Item {
 
   function dismissWriteError() { writeError = "" }
 
-  function mutate(args) {
+  function mutate(args, onSuccess) {
     if (busy && current && JSON.stringify(current.args) === JSON.stringify(args)) return
     pendingAction = actionLabel(args)
     enqueue(args, function(code, out, err) {
@@ -214,7 +258,14 @@ Item {
         try {
           var okParsed = JSON.parse(out)
           if (okParsed.lastTwoWay) root.lastTwoWay = String(okParsed.lastTwoWay)
+          if (okParsed.paneSources) {
+            var src = okParsed.paneSources
+            if (src.left !== null && src.left !== undefined) root.rememberPaneSource("left", src.left)
+            if (src.middle !== null && src.middle !== undefined) root.rememberPaneSource("middle", src.middle)
+            if (src.right !== null && src.right !== undefined) root.rememberPaneSource("right", src.right)
+          }
         } catch (e2) {}
+        if (onSuccess) onSuccess()
       }
       root.refresh()
     })
@@ -258,7 +309,7 @@ Item {
 
   Timer {
     id: watchdog
-    interval: 18000
+    interval: 32000
     repeat: false
     onTriggered: {
       if (!root.current) return

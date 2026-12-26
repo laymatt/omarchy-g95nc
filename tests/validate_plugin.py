@@ -107,15 +107,27 @@ def check_qml_syntax(path: Path) -> None:
     if rel.endswith("Panel.qml") and "Flickable" not in text:
         fail("Panel.qml must wrap the popover body in a Flickable")
     if rel.endswith("PopupBody.qml"):
-        for needle in ("hasCursor", "PanelSlider", "writeError", "2-way (last used)", "PIP WINDOW"):
+        for needle in ("hasCursor", "PanelSlider", "writeError", "2-way (last used)", "PIP WINDOW", "ensureCursorVisible", "clampCursor"):
             if needle not in text:
                 fail(f"ui/PopupBody.qml missing {needle}")
         if "VCP 0x" in text or "SAM / 0x747B" in text or "BUS n" in text or "`ddcutil" in text:
             fail("ui/PopupBody.qml still exposes hardware jargon in user-facing strings")
+        if "v !== null && v !== undefined" not in text:
+            fail("ui/PopupBody.qml sourceActive must ignore null pane sources")
+        headers = text.split("PanelSectionHeader")
+        if len(headers) < 2:
+            fail("ui/PopupBody.qml is missing PanelSectionHeader")
+        for block in headers[1:]:
+            snippet = block.split("}", 1)[0]
+            if "color: root.ink" not in snippet:
+                fail("every PanelSectionHeader must set color: root.ink")
     if rel.endswith("Service.qml"):
-        for needle in ("writeError", "onRunningChanged", "watchdog", "pendingAction", "lastTwoWay"):
+        for needle in ("writeError", "onRunningChanged", "watchdog", "pendingAction", "lastTwoWay", "watchdogMs"):
             if needle not in text:
                 fail(f"Service.qml missing {needle}")
+        set_layout = text.split("function setLayout", 1)[-1].split("function setPaneInput", 1)[0]
+        if "lastTwoWay" in set_layout:
+            fail("Service.qml must not set lastTwoWay before a layout write succeeds")
     if rel.endswith("Panel.qml"):
         for needle in ("onMoveRequested", "onActivateRequested", "Single"):
             if needle not in text:

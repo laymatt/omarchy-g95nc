@@ -9,11 +9,13 @@ G95NC_DDCUTIL so tests can mock it.
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -193,6 +195,10 @@ def reenum_timeout() -> float:
     return 3.0 * settle_scale() if settle_scale() > 0 else 0.0
 
 
+_ACTIVE_CHILD: subprocess.Popen[str] | None = None
+_SIGNAL_INSTALLED = False
+
+
 def lock_path() -> Path:
     override = os.environ.get("G95NC_LOCK_FILE", "").strip()
     if override:
@@ -201,6 +207,60 @@ def lock_path() -> Path:
     if runtime:
         return Path(runtime) / "g95nc.lock"
     return Path(f"/tmp/g95nc-{os.getuid()}.lock")
+
+
+def lock_timeout() -> float:
+    raw = os.environ.get("G95NC_LOCK_TIMEOUT", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return 9.0
+
+
+def kill_active_child() -> None:
+    global _ACTIVE_CHILD
+    proc = _ACTIVE_CHILD
+    if proc is None or proc.poll() is not None:
+        _ACTIVE_CHILD = None
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.4)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=0.4)
+        except Exception:
+            pass
+    _ACTIVE_CHILD = None
+
+
+def _handle_stop(signum: int, _frame: Any) -> None:
+    kill_active_child()
+    raise SystemExit(128 + int(signum))
+
+
+def install_signal_handlers() -> None:
+    global _SIGNAL_INSTALLED
+    if _SIGNAL_INSTALLED:
+        return
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+    _SIGNAL_INSTALLED = True
 
 
 class I2CLock:
@@ -213,7 +273,25 @@ class I2CLock:
     def __enter__(self) -> "I2CLock":
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fh = open(self.path, "a+", encoding="utf-8")
-        fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        deadline = time.monotonic() + lock_timeout()
+        while True:
+            try:
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK}:
+                    raise
+                if time.monotonic() >= deadline:
+                    try:
+                        self.fh.close()
+                    except OSError:
+                        pass
+                    self.fh = None
+                    raise CtlError(
+                        "The monitor is busy with another G95NC command. Retry in a moment.",
+                        code="busy",
+                    ) from exc
+                time.sleep(0.05)
         try:
             self.fh.seek(0)
             self.fh.truncate()
@@ -330,13 +408,7 @@ class Ddc:
         attempts = 3  # first try plus 1–2 short retries
         for attempt in range(attempts):
             try:
-                proc = subprocess.run(
-                    self._cmd(args, bus=bus),
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                )
+                proc = self._run_once(self._cmd(args, bus=bus), timeout=timeout)
             except FileNotFoundError as exc:
                 raise CtlError(
                     "ddcutil is not installed. Install the ddcutil package, then retry.",
@@ -346,7 +418,7 @@ class Ddc:
                 if attempt + 1 < attempts:
                     retry_backoff(attempt)
                     continue
-                raise CtlError("ddcutil timed out talking to the monitor.", code="timeout") from exc
+                raise CtlError("The monitor helper timed out. Retry in a moment.", code="timeout") from exc
             last_proc = proc
             text = (proc.stdout or "") + "\n" + (proc.stderr or "")
             if proc.returncode == 0 or not is_transient_ddc(text):
@@ -357,6 +429,26 @@ class Ddc:
             return proc
         assert last_proc is not None
         return last_proc
+
+    def _run_once(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        global _ACTIVE_CHILD
+        child = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        _ACTIVE_CHILD = child
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_active_child()
+            raise
+        finally:
+            if _ACTIVE_CHILD is child:
+                _ACTIVE_CHILD = None
+        return subprocess.CompletedProcess(cmd, child.returncode or 0, stdout, stderr)
 
     def detect_text(self, scoped: bool = True) -> str:
         proc = self.run(["detect"], timeout=30.0, bus=self.bus if scoped else None)
@@ -375,13 +467,13 @@ class Ddc:
             parsed = parse_getvcp(text, code)
         if parsed is None:
             classify_ddc_failure(text, vcp=code)
-            raise CtlError(f"Could not read VCP 0x{code:02X}.", code="read_failed", details={"output": text.strip()})
+            raise CtlError(read_fail_message(code), code="read_failed", details={"output": text.strip()})
         return parsed
 
     def setvcp(self, code: int, value: int) -> None:
         if code == VCP_LAYOUT and (value & 0xFF) == FORBIDDEN_LAYOUT:
             raise CtlError(
-                "Layout 0x02 is forbidden: it blanks the screen on US LS57CG952NNXZA units.",
+                "That layout blanks the screen on this monitor and is blocked.",
                 code="forbidden_layout",
             )
         proc = self.run(["setvcp", f"0x{code:02X}", f"0x{value:04X}" if value > 0xFF else f"0x{value:02X}"])
@@ -389,7 +481,7 @@ class Ddc:
         if proc.returncode != 0:
             classify_ddc_failure(text, vcp=code)
             raise CtlError(
-                f"Failed to write VCP 0x{code:02X} = 0x{value:X}.",
+                write_fail_message(code),
                 code="write_failed",
                 details={"output": text.strip()},
             )
@@ -407,7 +499,7 @@ def classify_ddc_failure(text: str, vcp: int | None = None) -> None:
         )
     if "unsupported feature" in lower or "feature code" in lower and "unsupported" in lower:
         raise CtlError(
-            "This G95NC firmware rejects PBP/PIP VCP codes. Firmware 1009.2 or newer is required for 0xE2/0xE3.",
+            "Monitor rejected split-screen control — firmware 1009.2 or newer is required.",
             code="unsupported_vcp",
             details={"vcp": vcp, "output": text.strip()},
         )
@@ -415,6 +507,30 @@ def classify_ddc_failure(text: str, vcp: int | None = None) -> None:
         raise CtlError("No DDC/CI display answered on this bus.", code="not_found", details={"output": text.strip()})
     if is_transient_ddc(text):
         raise CtlError("The monitor DDC/CI bus is busy. Retry in a moment.", code="busy", details={"output": text.strip()})
+
+
+def read_fail_message(code: int) -> str:
+    return {
+        VCP_LAYOUT: "Could not read monitor layout.",
+        VCP_PANE_SOURCE: "Could not read pane inputs.",
+        VCP_AUDIO: "Could not read the audio source.",
+        VCP_INPUT: "Could not read the current input.",
+        VCP_LIGHT_POWER: "Could not read lighting power.",
+        VCP_LIGHT_EFFECT: "Could not read the lighting effect.",
+        VCP_LIGHT_COLOR: "Could not read the lighting color.",
+    }.get(code, "Could not read a monitor setting.")
+
+
+def write_fail_message(code: int) -> str:
+    return {
+        VCP_LAYOUT: "Failed to change monitor layout.",
+        VCP_PANE_SOURCE: "Failed to change monitor input.",
+        VCP_AUDIO: "Failed to change the audio source.",
+        VCP_INPUT: "Failed to change monitor input.",
+        VCP_LIGHT_POWER: "Failed to change lighting power.",
+        VCP_LIGHT_EFFECT: "Failed to change the lighting effect.",
+        VCP_LIGHT_COLOR: "Failed to change the lighting color.",
+    }.get(code, "Failed to change a monitor setting.")
 
 
 def parse_getvcp(text: str, code: int) -> tuple[int, int] | None:
@@ -712,11 +828,17 @@ def decode_pane_sources(raw: int | None, layout: dict[str, Any]) -> dict[str, An
         if valid_pane_source(source):
             result[pane] = source
 
+    # getvcp E3 status markers: high byte 0x10 in 2-way / PIP, 0xC0 in 3PBP.
+    # These are not pane sources. Never treat 0x10xx as Left = DisplayPort.
+    if high in {0x10, 0xC0}:
+        result["marker"] = "2pbp" if high == 0x10 else "3pbp"
+        result["labels"] = {}
+        return result
+
     # Command / last-write form: (pane << 8) | source. High byte 0x00/0x01/0x02
-    # is a pane index only when the family is 3PBP or the value cannot be a
-    # packed 2-way pair of full source bytes. Never nibble-split: DP is 0x10.
+    # is a pane index. Never nibble-split: DP is 0x10.
     command_form = high in PANE_INDEX and valid_pane_source(low)
-    packed_pair = valid_pane_source(high) and valid_pane_source(low)
+    packed_pair = valid_pane_source(high) and valid_pane_source(low) and high != 0x10
 
     if family in {"2pbp", "pip"}:
         if packed_pair:
@@ -724,16 +846,12 @@ def decode_pane_sources(raw: int | None, layout: dict[str, Any]) -> dict[str, An
             assign("right", low)
         elif command_form:
             assign(PANE_INDEX[high], low)
-    elif family == "3pbp" or high == 0xC0:
+    elif family == "3pbp":
         if command_form:
             assign(PANE_INDEX[high], low)
         elif packed_pair:
             assign("left", high)
             assign("right", low)
-        elif high == 0xC0 and valid_pane_source(low):
-            # 3PBP packed status uses high byte 0xC0; a lone low source byte
-            # cannot identify three panes without corrupting DP/HDMI values.
-            pass
     elif packed_pair:
         assign("left", high)
         assign("right", low)
@@ -759,11 +877,11 @@ def resolve_layout(token: str) -> int:
         value = parsed & 0xFF
     if value == FORBIDDEN_LAYOUT:
         raise CtlError(
-            "Layout 0x02 is forbidden: it blanks the screen on US LS57CG952NNXZA units.",
+            "That layout blanks the screen on this monitor and is blocked.",
             code="forbidden_layout",
         )
     if value not in LAYOUT_LABELS:
-        raise CtlError(f"Unsupported layout value 0x{value:02X}.", code="bad_argument")
+        raise CtlError("Unsupported layout value.", code="bad_argument")
     return value
 
 
@@ -963,16 +1081,15 @@ class Controller:
         diagnostics = self.diagnose_payload(monitor, fw)
         cfg = load_config()
         panes = decode_pane_sources(pane_raw, layout)
-        if layout.get("family") == "3pbp":
-            stored = cfg.get("paneSources") if isinstance(cfg.get("paneSources"), dict) else {}
-            for pane in ("left", "middle", "right"):
-                if panes.get(pane) is None and stored.get(pane) in PANE_SOURCE_LABELS:
-                    panes[pane] = stored[pane]
-            panes["labels"] = {
-                pane: PANE_SOURCE_LABELS.get(panes[pane])
-                for pane in ("left", "middle", "right")
-                if panes.get(pane) is not None
-            }
+        stored = cfg.get("paneSources") if isinstance(cfg.get("paneSources"), dict) else {}
+        for pane in ("left", "middle", "right"):
+            if panes.get(pane) is None and stored.get(pane) in PANE_SOURCE_LABELS:
+                panes[pane] = stored[pane]
+        panes["labels"] = {
+            pane: PANE_SOURCE_LABELS.get(panes[pane])
+            for pane in ("left", "middle", "right")
+            if panes.get(pane) is not None
+        }
         return {
             "ok": diagnostics["ok"] or fw.get("vcpSupported") is True,
             "monitor": monitor,
@@ -1081,7 +1198,7 @@ class Controller:
     def set_layout(self, target: int) -> dict[str, Any]:
         if target == FORBIDDEN_LAYOUT:
             raise CtlError(
-                "Layout 0x02 is forbidden: it blanks the screen on US LS57CG952NNXZA units.",
+                "That layout blanks the screen on this monitor and is blocked.",
                 code="forbidden_layout",
             )
         self.ensure()
@@ -1146,6 +1263,18 @@ class Controller:
         }
         if readback:
             payload.update(readback)
+            panes = payload.get("paneSources")
+            if isinstance(panes, dict):
+                cfg = load_config()
+                stored = cfg.get("paneSources") if isinstance(cfg.get("paneSources"), dict) else {}
+                for pane_name in ("left", "middle", "right"):
+                    if panes.get(pane_name) is None and stored.get(pane_name) in PANE_SOURCE_LABELS:
+                        panes[pane_name] = stored[pane_name]
+                panes["labels"] = {
+                    pane_name: PANE_SOURCE_LABELS.get(panes[pane_name])
+                    for pane_name in ("left", "middle", "right")
+                    if panes.get(pane_name) is not None
+                }
         if pending:
             payload["pending"] = True
         return payload
@@ -1300,7 +1429,7 @@ def build_parser() -> argparse.ArgumentParser:
     pane.add_argument("pane", help="left|middle|right")
     pane.add_argument("source", help="hdmi1|hdmi2|hdmi3|dp")
 
-    inp = sub.add_parser("input", help="Set single-source input (VCP 0x60)", parents=[json_parent])
+    inp = sub.add_parser("input", help="Set single-source input", parents=[json_parent])
     inp.add_argument("source", help="dp|hdmi1|hdmi2|hdmi3")
 
     audio = sub.add_parser("audio", help="Set PBP audio source pane", parents=[json_parent])
@@ -1335,6 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
     as_json = bool(args.json or getattr(args, "json_cmd", False) or args.cmd == "status")
     force = bool(args.force or getattr(args, "force_cmd", False) or env_flag("G95NC_FORCE"))
 
+    install_signal_handlers()
     ddc = Ddc(resolve_ddcutil(args.ddcutil), resolve_bus(args.bus))
     ctl = Controller(ddc, ddc.bus, force=force)
     try:
@@ -1372,7 +1502,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     except CtlError as exc:
-        err = {"ok": False, "error": str(exc), "code": exc.code, "details": exc.details}
+        err = {
+            "ok": False,
+            "error": str(exc),
+            "code": exc.code,
+            "error_code": exc.code,
+            "details": exc.details,
+        }
         if as_json or args.cmd in {"status", "diagnose"}:
             json.dump(err, sys.stdout, indent=2, sort_keys=True)
             sys.stdout.write("\n")
@@ -1382,4 +1518,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    finally:
+        kill_active_child()

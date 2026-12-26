@@ -48,6 +48,9 @@ ColumnLayout {
   property int cursorRow: 0
   property int cursorCol: 0
   property int colorIndex: 0
+  property var cursorItems: ({})
+
+  onCursorRowsChanged: root.clampCursor()
 
   readonly property var layoutButtons: [
     { id: "single", label: "Single" },
@@ -74,15 +77,15 @@ ColumnLayout {
     { id: "hdmi3", label: "HDMI 3", raw: 0x02 }
   ]
   readonly property var colorSwatches: [
-    { id: 0, color: "#ff2a2a" },
-    { id: 4, color: "#ff8a1a" },
-    { id: 8, color: "#f5e14a" },
-    { id: 13, color: "#3dcc5a" },
-    { id: 18, color: "#2aa8ff" },
-    { id: 24, color: "#e056c8" },
-    { id: 30, color: "#ffffff" },
-    { id: 39, color: "#7a1a1a" },
-    { id: 51, color: "#202020" }
+    { id: 0, color: "#ff2a2a", name: "Red" },
+    { id: 4, color: "#ff8a1a", name: "Orange" },
+    { id: 8, color: "#f5e14a", name: "Yellow" },
+    { id: 13, color: "#3dcc5a", name: "Green" },
+    { id: 18, color: "#2aa8ff", name: "Blue" },
+    { id: 24, color: "#e056c8", name: "Pink" },
+    { id: 30, color: "#ffffff", name: "White" },
+    { id: 39, color: "#7a1a1a", name: "Dark red" },
+    { id: 51, color: "#202020", name: "Charcoal" }
   ]
 
   readonly property var cursorRows: {
@@ -151,6 +154,7 @@ ColumnLayout {
     var labels = root.paneSources.labels || ({})
     if (labels[paneId]) return labels[paneId]
     var raw = root.paneSources[paneId]
+    if (raw === null || raw === undefined) return "n/a"
     if (raw === 0x10) return "DisplayPort"
     if (raw === 0x00) return "HDMI 1"
     if (raw === 0x01) return "HDMI 2"
@@ -159,11 +163,62 @@ ColumnLayout {
   }
 
   function sourceActive(paneId, raw) {
-    return Number(root.paneSources[paneId]) === Number(raw)
+    var v = root.paneSources[paneId]
+    return v !== null && v !== undefined && Number(v) === Number(raw)
   }
 
   function singleInputActive(raw) {
-    return root.status && root.status.input && Number(root.status.input.raw) === Number(raw)
+    var v = root.status && root.status.input ? root.status.input.raw : null
+    return v !== null && v !== undefined && Number(v) === Number(raw)
+  }
+
+  function colorHeader() {
+    var current = root.lighting.color
+    if (current === null || current === undefined) return "Color"
+    for (var i = 0; i < root.colorSwatches.length; i++) {
+      if (root.colorSwatches[i].id === current)
+        return "Color · " + root.colorSwatches[i].name
+    }
+    return "Color"
+  }
+
+  function cursorKey(kind, id, pane) {
+    return String(kind) + ":" + String(pane || "") + ":" + String(id)
+  }
+
+  function rememberCursor(kind, id, item, pane) {
+    root.cursorItems[root.cursorKey(kind, id, pane)] = item
+  }
+
+  function clampCursor() {
+    if (!root.cursorRows || root.cursorRows.length === 0) {
+      root.cursorRow = 0
+      root.cursorCol = 0
+      return
+    }
+    root.cursorRow = Math.max(0, Math.min(root.cursorRows.length - 1, root.cursorRow))
+    var row = root.cursorRows[root.cursorRow] || []
+    root.cursorCol = Math.max(0, Math.min(Math.max(0, row.length - 1), root.cursorCol))
+  }
+
+  function ensureCursorVisible(item) {
+    if (!item || !root.flickable) return
+    var flick = root.flickable
+    var maxY = Math.max(0, flick.contentHeight - flick.height)
+    if (maxY <= 0) return
+    var margin = Style.space(6)
+    var top = item.mapToItem(root, 0, 0).y
+    var bottom = top + item.height
+    if (top < flick.contentY + margin)
+      flick.contentY = Math.max(0, Math.min(maxY, top - margin))
+    else if (bottom > flick.contentY + flick.height - margin)
+      flick.contentY = Math.max(0, Math.min(maxY, bottom + margin - flick.height))
+  }
+
+  function revealCursor() {
+    var item = root.currentCursor()
+    if (!item) return
+    root.ensureCursorVisible(root.cursorItems[root.cursorKey(item.kind, item.id, item.pane)])
   }
 
   function isActiveLayout(id) {
@@ -216,6 +271,7 @@ ColumnLayout {
         root.cursorActive = true
         root.cursorRow = r
         root.cursorCol = c
+        root.revealCursor()
         return
       }
     }
@@ -224,6 +280,7 @@ ColumnLayout {
   function moveCursor(dx, dy) {
     if (!root.cursorActive) {
       root.cursorActive = true
+      root.revealCursor()
       return
     }
     if (dy !== 0) {
@@ -239,6 +296,7 @@ ColumnLayout {
         root.cursorCol = Math.max(0, Math.min(Math.max(0, row.length - 1), root.cursorCol + dx))
       }
     }
+    root.revealCursor()
   }
 
   function activateCursor() {
@@ -338,6 +396,7 @@ ColumnLayout {
           hasCursor: root.cursorHere("dismiss", "dismiss")
           onClicked: if (root.service) root.service.dismissWriteError()
           onHovered: function(isHovered) { if (isHovered) root.pointCursor("dismiss", "dismiss") }
+          Component.onCompleted: root.rememberCursor("dismiss", "dismiss", this)
         }
       }
     }
@@ -376,6 +435,7 @@ ColumnLayout {
         hasCursor: root.cursorHere("bus", "bus")
         onClicked: root.applyBus()
         onHovered: function(isHovered) { if (isHovered) root.pointCursor("bus", "bus") }
+        Component.onCompleted: root.rememberCursor("bus", "bus", this)
       }
     }
   }
@@ -404,6 +464,7 @@ ColumnLayout {
           if (!isHovered) return
           root.pointCursor("tab", modelData.value)
         }
+        Component.onCompleted: root.rememberCursor("tab", modelData.value, this)
       }
     }
   }
@@ -416,6 +477,7 @@ ColumnLayout {
     PanelSectionHeader {
       text: "LAYOUT"
       foreground: root.ink
+      color: root.ink
       fontFamily: root.fontFamily
     }
 
@@ -443,6 +505,7 @@ ColumnLayout {
             enabled: root.controlsEnabled
             onClicked: if (root.service) root.service.setLayout(modelData.id)
             onHovered: function(isHovered) { if (isHovered) root.pointCursor("layout", modelData.id) }
+            Component.onCompleted: root.rememberCursor("layout", modelData.id, this)
           }
           Rectangle {
             anchors.fill: parent
@@ -460,6 +523,7 @@ ColumnLayout {
       visible: root.layout.family === "single" || root.layout.family === "unknown"
       text: "INPUT"
       foreground: root.ink
+      color: root.ink
       fontFamily: root.fontFamily
     }
     Flow {
@@ -484,6 +548,7 @@ ColumnLayout {
             enabled: root.controlsEnabled
             onClicked: if (root.service) root.service.setInput(modelData.id)
             onHovered: function(isHovered) { if (isHovered) root.pointCursor("input", modelData.id) }
+            Component.onCompleted: root.rememberCursor("input", modelData.id, this)
           }
           Rectangle {
             anchors.fill: parent
@@ -508,6 +573,7 @@ ColumnLayout {
         PanelSectionHeader {
           text: root.paneTitle(paneCol.paneId) + "  ·  " + root.paneSourceLabel(paneCol.paneId)
           foreground: root.ink
+          color: root.ink
           fontFamily: root.fontFamily
         }
         Flow {
@@ -531,6 +597,7 @@ ColumnLayout {
                 enabled: root.controlsEnabled
                 onClicked: if (root.service) root.service.setPaneInput(paneCol.paneId, modelData.id)
                 onHovered: function(isHovered) { if (isHovered) root.pointCursor("pane", modelData.id, paneCol.paneId) }
+                Component.onCompleted: root.rememberCursor("pane", modelData.id, this, paneCol.paneId)
               }
               Rectangle {
                 anchors.fill: parent
@@ -550,6 +617,7 @@ ColumnLayout {
       visible: root.layout.family !== "single"
       text: "PBP AUDIO"
       foreground: root.ink
+      color: root.ink
       fontFamily: root.fontFamily
     }
     Flow {
@@ -578,6 +646,7 @@ ColumnLayout {
             enabled: root.controlsEnabled
             onClicked: if (root.service) root.service.setAudio(modelData.id)
             onHovered: function(isHovered) { if (isHovered) root.pointCursor("audio", modelData.id) }
+            Component.onCompleted: root.rememberCursor("audio", modelData.id, this)
           }
           Rectangle {
             anchors.fill: parent
@@ -600,6 +669,7 @@ ColumnLayout {
     PanelSectionHeader {
       text: "POWER"
       foreground: root.ink
+      color: root.ink
       fontFamily: root.fontFamily
     }
     RowLayout {
@@ -621,6 +691,7 @@ ColumnLayout {
           enabled: root.controlsEnabled && !root.lighting.coresync
           onClicked: if (root.service) root.service.setLightPower("off")
           onHovered: function(isHovered) { if (isHovered) root.pointCursor("lightPower", "off") }
+          Component.onCompleted: root.rememberCursor("lightPower", "off", this)
         }
         Rectangle {
           anchors.fill: parent
@@ -647,6 +718,7 @@ ColumnLayout {
           enabled: root.controlsEnabled && !root.lighting.coresync
           onClicked: if (root.service) root.service.setLightPower("manual")
           onHovered: function(isHovered) { if (isHovered) root.pointCursor("lightPower", "manual") }
+          Component.onCompleted: root.rememberCursor("lightPower", "manual", this)
         }
         Rectangle {
           anchors.fill: parent
@@ -672,6 +744,7 @@ ColumnLayout {
     PanelSectionHeader {
       text: root.lighting.power === 1 ? "EFFECT" : "EFFECT  ·  n/a"
       foreground: root.ink
+      color: root.ink
       fontFamily: root.fontFamily
     }
     GridLayout {
@@ -705,6 +778,7 @@ ColumnLayout {
             enabled: root.lightingWritable
             onClicked: if (root.service) root.service.setLightEffect(String(modelData.id))
             onHovered: function(isHovered) { if (isHovered) root.pointCursor("effect", String(modelData.id)) }
+            Component.onCompleted: root.rememberCursor("effect", String(modelData.id), this)
           }
           Rectangle {
             anchors.fill: parent
@@ -719,8 +793,9 @@ ColumnLayout {
     }
 
     PanelSectionHeader {
-      text: "Color  " + (root.lighting.color !== null && root.lighting.color !== undefined ? root.lighting.color : "n/a")
+      text: root.colorHeader()
       foreground: root.ink
+      color: root.ink
       fontFamily: root.fontFamily
     }
     Flow {
@@ -753,6 +828,7 @@ ColumnLayout {
             onClicked: if (root.service) root.service.setLightColor(String(parent.modelData.id))
             onContainsMouseChanged: if (containsMouse) root.pointCursor("swatch", String(parent.modelData.id))
           }
+          Component.onCompleted: root.rememberCursor("swatch", String(modelData.id), this)
         }
       }
     }
@@ -772,6 +848,7 @@ ColumnLayout {
           hasCursor: root.cursorHere("slider", "color")
           onClicked: root.nudgeColor(-1)
           onHovered: function(isHovered) { if (isHovered) root.pointCursor("slider", "color") }
+          Component.onCompleted: root.rememberCursor("slider", "color", this)
         }
         Rectangle {
           anchors.fill: parent

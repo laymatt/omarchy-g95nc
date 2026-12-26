@@ -367,9 +367,10 @@ class CtlTest(unittest.TestCase):
 
     def test_decode_pane_sources_displayport_and_middle(self) -> None:
         two = CTL_MOD.decode_pane_sources(0x1000, {"family": "2pbp"})
-        self.assertEqual(two["left"], 0x10)
-        self.assertEqual(two["right"], 0x00)
-        self.assertEqual(two["labels"]["left"], "DisplayPort")
+        self.assertIsNone(two["left"])
+        self.assertIsNone(two["right"])
+        self.assertEqual(two.get("marker"), "2pbp")
+        self.assertNotEqual(two["left"], 0x10)
         swapped = CTL_MOD.decode_pane_sources(0x0010, {"family": "2pbp"})
         self.assertEqual(swapped["left"], 0x00)
         self.assertEqual(swapped["right"], 0x10)
@@ -379,10 +380,13 @@ class CtlTest(unittest.TestCase):
         middle = CTL_MOD.decode_pane_sources(0x0110, {"family": "3pbp"})
         self.assertEqual(middle["middle"], 0x10)
         self.assertEqual(middle["labels"]["middle"], "DisplayPort")
+        marker = CTL_MOD.decode_pane_sources(0xC010, {"family": "3pbp"})
+        self.assertIsNone(marker["left"])
+        self.assertIsNone(marker["middle"])
+        self.assertIsNone(marker["right"])
+        self.assertEqual(marker.get("marker"), "3pbp")
         left = CTL_MOD.decode_pane_sources(0x0001, {"family": "3pbp"})
         self.assertEqual(left["left"], 0x01)
-        # Nibble-splitting 0x10 would have turned DP into HDMI; ensure that never happens.
-        self.assertNotEqual(two["left"], 0x00)
 
         self.state.write_text(json.dumps({
             "e2": 0x3901, "e3": 0x1000, "e8": 0, "60": 0x0F,
@@ -391,15 +395,26 @@ class CtlTest(unittest.TestCase):
         }), encoding="utf-8")
         proc = self.run_ctl("status", "--json", check=True)
         panes = self.json_out(proc)["paneSources"]
+        self.assertIsNone(panes["left"])
+        self.assertIsNone(panes["right"])
+        self.assertNotEqual(panes["left"], 0x10)
+
+        cfg = self.dir / "panes.json"
+        cfg.write_text(json.dumps({"paneSources": {"left": 0x10, "right": 0x00}}), encoding="utf-8")
+        proc = self.run_ctl("status", "--json", extra_env={"G95NC_CONFIG": str(cfg)}, check=True)
+        panes = self.json_out(proc)["paneSources"]
         self.assertEqual(panes["left"], 0x10)
         self.assertEqual(panes["right"], 0x00)
 
         self.log.write_text("", encoding="utf-8")
         self.state.write_text(json.dumps({
-            "e2": 0x3909, "e3": 0x0110, "e8": 0, "60": 0x0F,
+            "e2": 0x3909, "e3": 0xC001, "e8": 0, "60": 0x0F,
             "f8": 1, "f9": 3, "fa": 8, "layout_cmd": 0x07,
             "left": 0x00, "middle": 0x10, "right": 0x01,
         }), encoding="utf-8")
+        proc = self.run_ctl("status", "--json", check=True)
+        panes = self.json_out(proc)["paneSources"]
+        self.assertIsNone(panes["middle"])
         proc = self.run_ctl("pane-input", "middle", "dp", "--json", check=True)
         data = self.json_out(proc)
         self.assertEqual(int(data["encoded"], 16), 0x0110)
@@ -468,6 +483,46 @@ class CtlTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertTrue(self.json_out(proc).get("pending"))
+
+    def test_flock_timeout_returns_busy(self) -> None:
+        lock_file = Path(self.env["G95NC_LOCK_FILE"])
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        holder = open(lock_file, "a+", encoding="utf-8")
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        try:
+            proc = self.run_ctl("detect", "--json", extra_env={"G95NC_LOCK_TIMEOUT": "0.2"})
+        finally:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+            holder.close()
+        self.assertNotEqual(proc.returncode, 0)
+        data = self.json_out(proc)
+        self.assertEqual(data["code"], "busy")
+        self.assertEqual(data["error_code"], "busy")
+        self.assertIn("busy", data["error"].lower())
+        self.assertNotIn("VCP 0x", data["error"])
+
+    def test_plain_language_error_messages(self) -> None:
+        proc = self.run_ctl("layout", "pip", "--json", extra_env={"MOCK_DDCUTIL_FAIL": "unsupported"})
+        self.assertNotEqual(proc.returncode, 0)
+        error = self.json_out(proc)["error"]
+        self.assertNotIn("VCP 0x", error)
+        self.assertNotIn("0xE2", error)
+        self.assertNotIn("0xE3", error)
+        self.assertIn("1009.2", error)
+
+        proc = self.run_ctl("layout", "0x02", "--json")
+        error = self.json_out(proc)["error"]
+        self.assertNotIn("0x02", error)
+        self.assertNotIn("VCP 0x", error)
+
+        for message in (
+            CTL_MOD.read_fail_message(0xE2),
+            CTL_MOD.write_fail_message(0xE3),
+            CTL_MOD.read_fail_message(0x60),
+        ):
+            self.assertNotIn("VCP 0x", message)
+            self.assertNotIn("0xE2", message)
+            self.assertNotIn("0xE3", message)
 
     def test_config_persists_bus(self) -> None:
         cfg = self.dir / "saved.json"

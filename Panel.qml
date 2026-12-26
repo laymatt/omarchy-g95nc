@@ -107,7 +107,10 @@ Panel {
       blocked: body.typing
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      onMoveRequested: function(dx, dy) { body.moveCursor(dx, dy) }
+      onMoveRequested: function(dx, dy) {
+        body.moveCursor(dx, dy)
+        body.revealCursor()
+      }
       onActivateRequested: if (body.cursorActive) body.activateCursor()
       onTextKey: function(text) {
         if (text === "1") body.tab = "layouts"
