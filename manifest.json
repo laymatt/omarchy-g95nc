@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "id": "laymatt.g95nc",
+  "name": "Odyssey G95NC",
+  "version": "1.0.0",
+  "author": "laymatt",
+  "license": "MIT",
+  "description": "Control the Samsung 57-inch Odyssey Neo G9 (G95NC / LS57CG952NNXZA): PBP/PIP layouts, per-pane inputs, PBP audio, single-source input, and rear Core Lighting+ over DDC/CI.",
+  "homepage": "https://github.com/laymatt/omarchy-g95nc",
+  "repository": "https://github.com/laymatt/omarchy-g95nc",
+  "keywords": [
+    "g95nc",
+    "odyssey",
+    "samsung",
+    "pbp",
+    "pip",
+    "ddc",
+    "monitor",
+    "lighting",
+    "bar-widget"
+  ],
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "G95NC",
+    "description": "PBP/PIP layouts, pane inputs, audio source, and Core Lighting+ for the Odyssey Neo G9 57\"",
+    "category": "System",
+    "aliases": [
+      "g95nc",
+      "odyssey",
+      "pbp",
+      "pip",
+      "neo g9",
+      "lighting"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "bus": 0,
+      "pollSeconds": 12,
+      "barLabel": "mode"
+    },
+    "schema": [
+      {
+        "key": "bus",
+        "type": "integer",
+        "label": "I2C bus override",
+        "min": 0,
+        "max": 64,
+        "step": 1,
+        "defaultValue": 0,
+        "description": "0 auto-detects the G95NC. Set the bus number from ddcutil detect if auto-detect misses the panel."
+      },
+      {
+        "key": "pollSeconds",
+        "type": "integer",
+        "label": "Status poll interval",
+        "min": 4,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 12,
+        "description": "Seconds between background status reads. Writes still refresh immediately."
+      },
+      {
+        "key": "barLabel",
+        "type": "enum",
+        "label": "Text beside the icon",
+        "options": [
+          "none",
+          "mode"
+        ],
+        "defaultValue": "mode",
+        "description": "Show the current layout (Single, 2PBP, 3PBP, PIP) next to the bar icon. Vertical bars stay icon-only."
+      }
+    ]
+  }
+}

@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Test / local
+tmp/
+*.log
+.cache/
+
+# Editor
+*~
+*.swp
+.idea/
+.vscode/
+.DS_Store
+
+# Local plugin config (never commit secrets)
+config.json

@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Validate the Omarchy plugin manifest, referenced files, and QML structure."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REQUIRED = ["schemaVersion", "id", "name", "version", "kinds", "entryPoints"]
+KIND_ENTRY = {
+    "bar": "bar",
+    "bar-widget": "barWidget",
+    "menu": "menu",
+    "overlay": "overlay",
+    "panel": "panel",
+    "service": "service",
+}
+SECTIONS = {"left", "centerBegin", "center", "centerEnd", "tray", "right"}
+
+
+def fail(msg: str) -> None:
+    print(f"validate_plugin: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def check_manifest() -> dict:
+    path = ROOT / "manifest.json"
+    if not path.is_file():
+        fail("missing manifest.json")
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        fail(f"manifest.json is not valid JSON: {exc}")
+    if manifest.get("schemaVersion") != 1:
+        fail("schemaVersion must be the number 1")
+    for field in REQUIRED:
+        if field not in manifest:
+            fail(f"missing required field '{field}'")
+    plugin_id = str(manifest["id"])
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", plugin_id) or ".." in plugin_id:
+        fail(f"invalid plugin id '{plugin_id}'")
+    if plugin_id.startswith("omarchy."):
+        fail("plugin id uses the reserved omarchy.* namespace")
+    kinds = manifest["kinds"]
+    if not isinstance(kinds, list) or not kinds:
+        fail("kinds must be a non-empty array")
+    entry = manifest["entryPoints"]
+    if not isinstance(entry, dict):
+        fail("entryPoints must be an object")
+    for kind in kinds:
+        key = KIND_ENTRY.get(kind)
+        if key and key not in entry:
+            fail(f"kind '{kind}' requires entryPoints.{key}")
+    for key, value in entry.items():
+        if not isinstance(value, str) or not value or value.startswith("/") or ".." in value:
+            fail(f"unsafe entry point {key}={value!r}")
+        if not (ROOT / value).is_file():
+            fail(f"entry point file not found: {value}")
+    bar = manifest.get("barWidget") or {}
+    section = bar.get("defaultSection")
+    if section is not None and section not in SECTIONS:
+        fail("barWidget.defaultSection is invalid")
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        if ".git" in dirnames:
+            dirnames.remove(".git")
+        for name in filenames + dirnames:
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                fail(f"symlinks are not allowed: {p.relative_to(ROOT)}")
+    return manifest
+
+
+def qml_files() -> list[Path]:
+    return sorted(p for p in ROOT.rglob("*.qml") if ".git" not in p.parts)
+
+
+def check_qml_syntax(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    if text.count("{") != text.count("}"):
+        fail(f"{path.relative_to(ROOT)}: unbalanced braces")
+    if text.count("(") != text.count(")"):
+        fail(f"{path.relative_to(ROOT)}: unbalanced parentheses")
+    if "import QtQuick" not in text:
+        fail(f"{path.relative_to(ROOT)}: missing import QtQuick")
+    # Referenced local QML / JS
+    for match in re.finditer(r'["\']([^"\']+\.(?:qml|js))["\']', text):
+        rel = match.group(1)
+        if rel.startswith("qs.") or rel.startswith("Qt"):
+            continue
+        candidate = (path.parent / rel).resolve()
+        if not candidate.is_file():
+            fail(f"{path.relative_to(ROOT)} references missing file {rel}")
+    if "g95nc-ctl" in text and "bin/g95nc-ctl" not in text and "pluginDir" not in text:
+        fail(f"{path.relative_to(ROOT)} mentions g95nc-ctl without a pluginDir path")
+
+
+def check_referenced_commands() -> None:
+    ctl = ROOT / "bin" / "g95nc-ctl"
+    if not ctl.is_file():
+        fail("bin/g95nc-ctl is missing")
+    if not os.access(ctl, os.X_OK):
+        fail("bin/g95nc-ctl is not executable")
+    for qml in qml_files():
+        text = qml.read_text(encoding="utf-8")
+        if "bin/g95nc-ctl" in text or "/g95nc-ctl" in text:
+            if not ctl.is_file():
+                fail(f"{qml.name} references g95nc-ctl which is missing")
+
+
+def main() -> int:
+    check_manifest()
+    files = qml_files()
+    if not files:
+        fail("no QML files found")
+    for path in files:
+        check_qml_syntax(path)
+    check_referenced_commands()
+    print(f"manifest and {len(files)} QML files look valid")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
