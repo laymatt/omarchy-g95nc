@@ -602,8 +602,16 @@ class CtlTest(unittest.TestCase):
         self.assertIn("interval: 600", service)
         self.assertIn('errCode === "busy"', service)
         self.assertIn("hasGoodStatus", service)
-        self.assertIn("controlsEnabled: !!(service && !service.mutating)", popup)
+        self.assertIn("controlsEnabled: !!service", popup)
+        self.assertNotIn("controlsEnabled: !!(service && !service.mutating)", popup)
         self.assertNotIn("controlsEnabled: !!(service && !service.busy)", popup)
+        self.assertNotIn("pointCursor", popup)
+        self.assertNotIn("onHovered", popup)
+        self.assertIn("pendingDomains", service)
+        self.assertIn("coalesceMutation", service)
+        self.assertIn("applyOptimistic", service)
+        self.assertIn("mergeStatus", service)
+        self.assertIn("popoverOpen", service)
         self.assertIn("colorHintVisible", popup)
         self.assertIn("last set", popup)
         apply_bus = popup.split("function applyBus", 1)[-1].split("function nudgeColor", 1)[0]
@@ -705,6 +713,178 @@ class CtlTest(unittest.TestCase):
         self.assertIn("SAM73D3", CTL_MOD.G95NC_PNP)
         pnp_only = CTL_MOD.is_g95nc({"mfg": "SAM", "pnp": "SAM73D3", "model": "", "product": None, "product_hex": ""})
         self.assertTrue(pnp_only)
+
+    def setvcp_commands(self) -> list[list[str]]:
+        return [argv for argv in self.commands() if "setvcp" in argv]
+
+    def getvcp_codes(self) -> list[int]:
+        codes = []
+        for argv in self.commands():
+            if "getvcp" in argv:
+                codes.append(int(argv[argv.index("getvcp") + 1], 0))
+        return codes
+
+    def test_noverify_on_status_marker_and_lighting_writes(self) -> None:
+        self.run_ctl("layout", "single", "--json", check=True)
+        layout_cmds = [c for c in self.setvcp_commands() if int(c[c.index("setvcp") + 1], 0) == 0xE2]
+        self.assertTrue(layout_cmds)
+        self.assertTrue(all("--noverify" in c for c in layout_cmds))
+
+        self.log.write_text("", encoding="utf-8")
+        self.run_ctl("pane-input", "left", "dp", "--json", check=True)
+        pane_cmds = [c for c in self.setvcp_commands() if int(c[c.index("setvcp") + 1], 0) == 0xE3]
+        self.assertTrue(pane_cmds)
+        self.assertTrue(all("--noverify" in c for c in pane_cmds))
+
+        for action, value, vcp in (("power", "manual", 0xF8), ("effect", "3", 0xF9), ("color", "12", 0xFA)):
+            self.log.write_text("", encoding="utf-8")
+            self.run_ctl("lighting", action, value, "--json", check=True)
+            cmds = [c for c in self.setvcp_commands() if int(c[c.index("setvcp") + 1], 0) == vcp]
+            self.assertTrue(cmds, action)
+            self.assertTrue(all("--noverify" in c for c in cmds), action)
+
+    def test_targeted_readback_skips_full_status(self) -> None:
+        self.run_ctl("status", "--json", check=True)
+        cases = (
+            (("lighting", "color", "12"), {0xFA}),
+            (("lighting", "effect", "5"), {0xF9, 0xFA}),
+            (("lighting", "power", "off"), {0xF8}),
+            (("audio", "2"), {0xE8}),
+            (("input", "hdmi1"), {0x60}),
+        )
+        for args, expected in cases:
+            self.log.write_text("", encoding="utf-8")
+            proc = self.run_ctl(*args, "--json", check=True)
+            data = self.json_out(proc)
+            self.assertTrue(data["ok"])
+            self.assertTrue(data.get("partial"))
+            cmds = self.commands()
+            self.assertFalse(any("detect" in c for c in cmds), args)
+            reads = self.getvcp_codes()
+            allowed = set(expected) | {0xF8, 0xF9, 0xE2}
+            self.assertTrue(set(reads).issubset(allowed), f"{args}: {reads}")
+            self.assertLess(len(reads), 7, f"{args}: {reads}")
+            self.assertNotEqual(sorted(set(reads)), [0x60, 0xE2, 0xE3, 0xE8, 0xF8, 0xF9, 0xFA])
+
+        self.log.write_text("", encoding="utf-8")
+        self.run_ctl("lighting", "color", "18", "--json", check=True)
+        cmds = self.commands()
+        set_at = max(i for i, c in enumerate(cmds) if "setvcp" in c)
+        after = [c for c in cmds[set_at + 1 :] if "getvcp" in c]
+        self.assertGreaterEqual(len(after), 1)
+        self.assertLessEqual(len(after), 2)
+        self.assertFalse(any("detect" in c for c in cmds))
+
+    def test_i2c_bus_cache_and_redetect_fallback(self) -> None:
+        cfg = self.dir / "cache.json"
+        proc = self.run_ctl("status", "--json", extra_env={"G95NC_CONFIG": str(cfg)}, check=True)
+        self.assertEqual(self.json_out(proc)["bus"], 7)
+        saved = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved.get("cachedBus"), 7)
+        self.assertTrue(any("detect" in c for c in self.commands()))
+
+        self.log.write_text("", encoding="utf-8")
+        proc = self.run_ctl("status", "--json", extra_env={"G95NC_CONFIG": str(cfg)}, check=True)
+        self.assertEqual(self.json_out(proc)["layout"]["family"], "single")
+        self.assertFalse(any("detect" in c for c in self.commands()))
+        buses = [c[c.index("--bus") + 1] for c in self.commands() if "--bus" in c]
+        self.assertTrue(buses)
+        self.assertTrue(all(b == "7" for b in buses))
+
+        cfg.write_text(json.dumps({"cachedBus": 99}), encoding="utf-8")
+        self.log.write_text("", encoding="utf-8")
+        proc = self.run_ctl(
+            "status", "--json",
+            extra_env={"G95NC_CONFIG": str(cfg), "MOCK_DDCUTIL_REQUIRE_BUS": "7"},
+            check=True,
+        )
+        self.assertEqual(self.json_out(proc)["bus"], 7)
+        self.assertTrue(any("detect" in c for c in self.commands()))
+        saved = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved.get("cachedBus"), 7)
+
+        proc = self.run_ctl("config", "--set-bus", "0", "--json", extra_env={"G95NC_CONFIG": str(cfg)}, check=True)
+        saved = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved.get("bus"), 0)
+        self.assertNotIn("cachedBus", saved)
+
+    def test_partial_status_merge_keeps_valid_fields(self) -> None:
+        previous = {
+            "layout": {"family": "2pbp", "command": 0x03, "label": "2-way 50/50", "raw": 0x3901},
+            "lighting": {"power": 1, "effect": 3, "color": 8, "colorApplicable": True, "coresync": False},
+            "audio": {"raw": 0, "pane": 0, "label": "Left / main"},
+            "input": {"raw": 0x0F, "label": "DisplayPort"},
+            "paneSources": {"left": 0x10, "right": 0x00, "labels": {"left": "DisplayPort", "right": "HDMI 1"}},
+        }
+        incoming = {
+            "layout": {"family": "unknown", "command": None, "label": "Unknown", "raw": None},
+            "lighting": {"power": None, "effect": None, "color": None, "colorApplicable": False, "coresync": False},
+            "audio": {"raw": None, "pane": None, "label": None},
+            "input": {"raw": None, "label": None},
+            "paneSources": {"left": None, "right": None, "raw": None, "labels": {}},
+        }
+        merged = CTL_MOD.merge_status(previous, incoming)
+        self.assertEqual(merged["layout"]["family"], "2pbp")
+        self.assertEqual(merged["layout"]["command"], 0x03)
+        self.assertEqual(merged["lighting"]["power"], 1)
+        self.assertEqual(merged["lighting"]["effect"], 3)
+        self.assertEqual(merged["lighting"]["color"], 8)
+        self.assertEqual(merged["audio"]["pane"], 0)
+        self.assertEqual(merged["input"]["raw"], 0x0F)
+        self.assertEqual(merged["paneSources"]["left"], 0x10)
+        self.assertEqual(merged["paneSources"]["right"], 0x00)
+
+        pending = CTL_MOD.merge_status(previous, {"lighting": {"power": 1, "effect": 5, "color": 12, "colorApplicable": True}}, {"color": True})
+        self.assertEqual(pending["lighting"]["color"], 8)
+
+        self.state.write_text(json.dumps({
+            "e2": 0x3900, "e3": 0x1000, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 3, "fa": 8, "layout_cmd": 0x00,
+        }), encoding="utf-8")
+        proc = self.run_ctl("status", "--json", extra_env={"MOCK_DDCUTIL_FAIL_VCP": "fa"}, check=True)
+        lighting = self.json_out(proc)["lighting"]
+        self.assertIsNone(lighting["color"])
+        recovered = CTL_MOD.merge_status(previous, self.json_out(proc))
+        self.assertEqual(recovered["lighting"]["color"], 8)
+        self.assertEqual(recovered["lighting"]["effect"], 3)
+
+    def test_color_pick_switches_non_color_effect_and_blocks_coresync(self) -> None:
+        self.state.write_text(json.dumps({
+            "e2": 0x3900, "e3": 0x1000, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 0, "fa": 0xFD, "layout_cmd": 0x00,
+        }), encoding="utf-8")
+        proc = self.run_ctl("lighting", "color", "18", "--json", check=True)
+        data = self.json_out(proc)
+        writes = self.setvcp_writes()
+        self.assertIn((0xF9, 0x03), writes)
+        self.assertIn((0xFA, 0x12), writes)
+        self.assertLess(writes.index((0xF9, 0x03)), writes.index((0xFA, 0x12)))
+        self.assertEqual(data["lighting"]["effect"], 3)
+        self.assertEqual(data["lighting"]["color"], 18)
+        self.assertTrue(data.get("switchedEffect"))
+
+        self.log.write_text("", encoding="utf-8")
+        self.state.write_text(json.dumps({
+            "e2": 0x3900, "e3": 0x1000, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 4, "fa": 0xFD, "layout_cmd": 0x00,
+        }), encoding="utf-8")
+        proc = self.run_ctl("lighting", "color", "4", "--json", check=True)
+        writes = self.setvcp_writes()
+        self.assertEqual(writes[0], (0xF9, 0x03))
+        self.assertIn((0xFA, 0x04), writes)
+
+        self.log.write_text("", encoding="utf-8")
+        self.state.write_text(json.dumps({
+            "e2": 0x3900, "e3": 0x1000, "e8": 0, "60": 0x0F,
+            "f8": 3, "f9": 3, "fa": 8, "layout_cmd": 0x00,
+        }), encoding="utf-8")
+        proc = self.run_ctl("lighting", "color", "8", "--json")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.json_out(proc)["code"], "coresync")
+        self.assertEqual(self.setvcp_writes(), [])
+        proc = self.run_ctl("lighting", "effect", "5", "--json")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.setvcp_writes(), [])
 
 
 if __name__ == "__main__":

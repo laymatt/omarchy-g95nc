@@ -16,6 +16,9 @@ TERSE = os.environ.get("MOCK_DDCUTIL_TERSE", "")
 FAIL = os.environ.get("MOCK_DDCUTIL_FAIL", "")
 FAIL_TIMES = int(os.environ.get("MOCK_DDCUTIL_FAIL_TIMES", "0") or 0)
 FAIL_AFTER_WRITE = os.environ.get("MOCK_DDCUTIL_FAIL_AFTER_WRITE", "")
+FAIL_BUS = os.environ.get("MOCK_DDCUTIL_FAIL_BUS", "")
+FAIL_VCP = os.environ.get("MOCK_DDCUTIL_FAIL_VCP", "")
+REQUIRE_BUS = os.environ.get("MOCK_DDCUTIL_REQUIRE_BUS", "")
 HOLD_MS = int(os.environ.get("MOCK_DDCUTIL_HOLD_MS", "0") or 0)
 
 
@@ -285,6 +288,14 @@ def main() -> int:
         print("Display not found: DDCRC_LOCKED Device or resource busy", file=sys.stderr)
         return 1
 
+    bus = bus_from(argv)
+    if REQUIRE_BUS and bus is not None and str(bus) != str(REQUIRE_BUS) and "detect" not in argv:
+        print("Display not found", file=sys.stderr)
+        return 1
+    if FAIL_BUS and bus is not None and str(bus) == str(FAIL_BUS) and "detect" not in argv:
+        print("Display not found", file=sys.stderr)
+        return 1
+
     if "detect" in argv:
         if FAIL_AFTER_WRITE and int(state.get("writes") or 0) > 0 and int(state.get("gone_reads") or 0) > 0:
             state["gone_reads"] = int(state["gone_reads"]) - 1
@@ -325,6 +336,9 @@ def main() -> int:
         field = mapping.get(code)
         if field is None:
             print(f"Unsupported feature code 0x{code:02x}", file=sys.stderr)
+            return 1
+        if FAIL_VCP and (FAIL_VCP.lower() in {f"{code:02x}", f"0x{code:02x}", str(code)}):
+            print(f"VCP code 0x{code:02x}: read failed", file=sys.stderr)
             return 1
         current = packed_e3(state) if code == 0xE3 else int(state[field])
         maximum = CNC_MAX.get(code, 0x33)

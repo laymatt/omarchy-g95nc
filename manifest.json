@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "laymatt.g95nc",
   "name": "Odyssey G95NC",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "laymatt",
   "license": "MIT",
   "description": "Control the Samsung 57-inch Odyssey Neo G9 (G95NC / LS57CG952NNXZA): PBP/PIP layouts, per-pane inputs, PBP audio, single-source input, and rear Core Lighting+ over DDC/CI.",
@@ -66,7 +66,7 @@
         "max": 60,
         "step": 1,
         "defaultValue": 12,
-        "description": "Seconds between background status reads. Writes still refresh immediately."
+        "description": "Seconds between status reads while the popover is open. Closed polling slows to about 50 seconds."
       },
       {
         "key": "barLabel",

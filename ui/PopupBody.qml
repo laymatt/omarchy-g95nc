@@ -21,8 +21,8 @@ ColumnLayout {
   readonly property var layout: status && status.layout ? status.layout : ({ family: "unknown", panes: [], label: "Unknown" })
   readonly property var lighting: status && status.lighting ? status.lighting : ({})
   readonly property var paneSources: status && status.paneSources ? status.paneSources : ({})
-  readonly property bool controlsEnabled: !!(service && !service.mutating)
-  readonly property bool lightingWritable: controlsEnabled && lighting.power === 1 && !lighting.coresync
+  readonly property bool controlsEnabled: !!service
+  readonly property bool lightingWritable: !!(service && lighting.power === 1 && !lighting.coresync)
   readonly property bool paneSourcesEstimated: !!(status && (status.paneSourcesEstimated === true || (status.paneSources && status.paneSources.estimated === true)))
   readonly property bool colorHintVisible: {
     if (!root.status) return false
@@ -37,32 +37,12 @@ ColumnLayout {
     var n = Number(current)
     return isFinite(n) && n >= 0 && n <= 51 && n !== 0xFD && root.lighting.power === 1
   }
-  readonly property bool colorControlsEnabled: lightingWritable && colorApplicable
+  readonly property bool colorControlsEnabled: lightingWritable
   readonly property int colorSliderValue: {
     if (!root.colorApplicable) return 0
     var n = Number(root.lighting.color)
     if (!isFinite(n) || n < 0 || n > 51) return 0
     return n
-  }
-  readonly property var issues: {
-    var list = []
-    var seen = ({})
-    function add(item) {
-      if (!item || !item.message) return
-      var key = String(item.message)
-      if (seen[key]) return
-      seen[key] = true
-      list.push(item)
-    }
-    if (service && service.writeError)
-      add({ code: "write", message: service.writeError, dismiss: true })
-    if (service && service.diagnostics && service.diagnostics.issues) {
-      for (var i = 0; i < service.diagnostics.issues.length; i++)
-        add(service.diagnostics.issues[i])
-    }
-    if (service && service.lastError)
-      add({ code: "error", message: service.lastError })
-    return list
   }
 
   property bool cursorActive: false
@@ -72,6 +52,9 @@ ColumnLayout {
   property var cursorItems: ({})
 
   onCursorRowsChanged: root.clampCursor()
+  onStatusChanged: root.syncModels()
+  onOpenedChanged: if (opened) root.syncModels()
+  Component.onCompleted: root.syncModels()
 
   readonly property var layoutButtons: [
     { id: "single", label: "Single" },
@@ -108,6 +91,34 @@ ColumnLayout {
     { id: 39, color: "#7a1a1a", name: "Dark red" },
     { id: 51, color: "#202020", name: "Charcoal" }
   ]
+  readonly property var tabButtons: [
+    { value: "layouts", label: "Layouts & Inputs" },
+    { value: "lighting", label: "Core Lighting" }
+  ]
+  readonly property var effectButtons: [
+    { id: 0, label: "Aurora" },
+    { id: 1, label: "Aurora Rotation" },
+    { id: 2, label: "Comet" },
+    { id: 3, label: "Static" },
+    { id: 4, label: "Rainbow" },
+    { id: 5, label: "Breathing" }
+  ]
+
+  ListModel { id: issueModel }
+  ListModel {
+    id: paneModel
+    ListElement { paneId: "left" }
+    ListElement { paneId: "middle" }
+    ListElement { paneId: "right" }
+  }
+  ListModel {
+    id: audioModel
+    ListElement { audioId: "0"; leftLabel: "Left"; mainLabel: "Main" }
+    ListElement { audioId: "1"; leftLabel: "Middle"; mainLabel: "Middle" }
+    ListElement { audioId: "2"; leftLabel: "Right"; mainLabel: "PIP window" }
+  }
+
+  readonly property int issueCount: issueModel.count
 
   readonly property var cursorRows: {
     var rows = []
@@ -119,7 +130,7 @@ ColumnLayout {
     }
     if (root.service && root.service.writeError)
       rows.push([{ kind: "dismiss", id: "dismiss" }])
-    if (root.issues.length > 0)
+    if (root.issueCount > 0)
       rows.push([{ kind: "bus", id: "bus" }])
     rows.push([{ kind: "tab", id: "layouts" }, { kind: "tab", id: "lighting" }])
     if (root.tab === "layouts") {
@@ -133,7 +144,7 @@ ColumnLayout {
           inputs.push({ kind: "input", id: root.inputButtons[s].id })
         rows.push(inputs)
       }
-      var panes = root.layout.panes || []
+      var panes = root.visiblePanes()
       for (var p = 0; p < panes.length; p++) {
         var paneRow = []
         for (var pi = 0; pi < root.paneInputButtons.length; pi++)
@@ -152,7 +163,7 @@ ColumnLayout {
       for (var e = 0; e < 6; e++)
         effects.push({ kind: "effect", id: String(e) })
       rows = rows.concat(chunk(effects, 2))
-      if (root.colorApplicable) {
+      if (root.colorControlsEnabled) {
         var swatches = []
         for (var c = 0; c < root.colorSwatches.length; c++)
           swatches.push({ kind: "swatch", id: String(root.colorSwatches[c].id), index: c })
@@ -164,6 +175,67 @@ ColumnLayout {
   }
 
   spacing: Style.space(12)
+
+  function visiblePanes() {
+    if (root.layout.family === "3pbp") return ["left", "middle", "right"]
+    if (root.layout.family === "2pbp" || root.layout.family === "pip") return ["left", "right"]
+    return []
+  }
+
+  function paneVisible(paneId) {
+    return root.visiblePanes().indexOf(paneId) >= 0
+  }
+
+  function audioVisible(audioId) {
+    if (root.layout.family === "single" || root.layout.family === "unknown") return false
+    if (String(audioId) === "1") return root.layout.family === "3pbp"
+    return true
+  }
+
+  function audioLabel(audioId, leftLabel, mainLabel) {
+    if (root.layout.family === "pip") return mainLabel
+    return leftLabel
+  }
+
+  function applying(domain) {
+    return !!(root.service && typeof root.service.domainPending === "function" && root.service.domainPending(domain))
+  }
+
+  function syncModels() {
+    var next = []
+    var seen = ({})
+    function add(item) {
+      if (!item || !item.message) return
+      var key = String(item.message)
+      if (seen[key]) return
+      seen[key] = true
+      next.push(item)
+    }
+    if (service && service.writeError)
+      add({ code: "write", message: service.writeError, dismiss: true })
+    if (service && service.diagnostics && service.diagnostics.issues) {
+      for (var i = 0; i < service.diagnostics.issues.length; i++)
+        add(service.diagnostics.issues[i])
+    }
+    if (service && service.lastError)
+      add({ code: "error", message: service.lastError })
+
+    var same = issueModel.count === next.length
+    if (same) {
+      for (var n = 0; n < next.length; n++) {
+        if (String(issueModel.get(n).message) !== String(next[n].message) || !!issueModel.get(n).dismiss !== !!next[n].dismiss)
+          same = false
+      }
+    }
+    if (same) return
+    issueModel.clear()
+    for (var k = 0; k < next.length; k++)
+      issueModel.append({
+        code: String(next[k].code || ""),
+        message: String(next[k].message),
+        dismiss: !!next[k].dismiss
+      })
+  }
 
   function paneTitle(paneId) {
     if (root.layout.family === "pip")
@@ -202,6 +274,7 @@ ColumnLayout {
   }
 
   function colorHeader() {
+    if (root.applying("color")) return "Color  ·  Applying…"
     if (!root.colorApplicable) return "Color  ·  n/a"
     var current = Number(root.lighting.color)
     if (!isFinite(current) || current < 0 || current > 51) return "Color  ·  n/a"
@@ -290,23 +363,6 @@ ColumnLayout {
     return String(item.id) === String(id)
   }
 
-  function pointCursor(kind, id, pane) {
-    for (var r = 0; r < root.cursorRows.length; r++) {
-      var row = root.cursorRows[r]
-      for (var c = 0; c < row.length; c++) {
-        var item = row[c]
-        if (item.kind !== kind) continue
-        if (pane && item.pane !== pane) continue
-        if (String(item.id) !== String(id)) continue
-        root.cursorActive = true
-        root.cursorRow = r
-        root.cursorCol = c
-        root.revealCursor()
-        return
-      }
-    }
-  }
-
   function moveCursor(dx, dy) {
     if (!root.cursorActive) {
       root.cursorActive = true
@@ -383,7 +439,7 @@ ColumnLayout {
       if (!root.service) return "Starting…"
       var bits = [String(root.layout.label || "Unknown")]
       if (root.service.pendingAction) bits.push(root.service.pendingAction)
-      else if (root.service.mutating) bits.push("Working…")
+      else if (root.service.mutating) bits.push("Applying…")
       if (root.twoWayUnknown()) bits.push("2-way split")
       return bits.join(" · ")
     }
@@ -398,9 +454,10 @@ ColumnLayout {
   }
 
   Repeater {
-    model: root.issues
+    model: issueModel
     BorderSurface {
-      required property var modelData
+      required property string message
+      required property bool dismiss
       Layout.fillWidth: true
       implicitHeight: issueRow.implicitHeight + Style.space(16)
       color: Util.alpha(Commons.Color.urgent, 0.10)
@@ -417,20 +474,19 @@ ColumnLayout {
           Layout.fillWidth: true
           wrapMode: Text.WordWrap
           textFormat: Text.PlainText
-          text: modelData.message
+          text: message
           color: root.ink
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
         }
         Button {
-          visible: !!modelData.dismiss
+          visible: dismiss
           text: "Dismiss"
           bordered: true
           foreground: root.ink
           fontFamily: root.fontFamily
           hasCursor: root.cursorHere("dismiss", "dismiss")
           onClicked: if (root.service) root.service.dismissWriteError()
-          onHovered: function(isHovered) { if (isHovered) root.pointCursor("dismiss", "dismiss") }
           Component.onCompleted: root.rememberCursor("dismiss", "dismiss", this)
         }
       }
@@ -438,7 +494,7 @@ ColumnLayout {
   }
 
   ColumnLayout {
-    visible: root.issues.length > 0
+    visible: root.issueCount > 0
     Layout.fillWidth: true
     spacing: Style.space(6)
     Text {
@@ -469,7 +525,6 @@ ColumnLayout {
         fontFamily: root.fontFamily
         hasCursor: root.cursorHere("bus", "bus")
         onClicked: root.applyBus()
-        onHovered: function(isHovered) { if (isHovered) root.pointCursor("bus", "bus") }
         Component.onCompleted: root.rememberCursor("bus", "bus", this)
       }
     }
@@ -479,10 +534,7 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: Style.spacing.xs
     Repeater {
-      model: [
-        { value: "layouts", label: "Layouts & Inputs" },
-        { value: "lighting", label: "Core Lighting" }
-      ]
+      model: root.tabButtons
       Button {
         required property var modelData
         width: (root.width - Style.spacing.xs) / 2
@@ -495,10 +547,6 @@ ColumnLayout {
         foreground: root.ink
         fontFamily: root.fontFamily
         onClicked: root.tab = modelData.value
-        onHovered: function(isHovered) {
-          if (!isHovered) return
-          root.pointCursor("tab", modelData.value)
-        }
         Component.onCompleted: root.rememberCursor("tab", modelData.value, this)
       }
     }
@@ -510,7 +558,7 @@ ColumnLayout {
     spacing: Style.space(10)
 
     PanelSectionHeader {
-      text: "LAYOUT"
+      text: root.applying("layout") ? "LAYOUT  ·  Applying…" : "LAYOUT"
       foreground: root.ink
       color: root.ink
       fontFamily: root.fontFamily
@@ -523,40 +571,26 @@ ColumnLayout {
       rowSpacing: Style.space(8)
       Repeater {
         model: root.layoutButtons
-        Item {
+        Button {
           required property var modelData
           Layout.fillWidth: true
-          implicitHeight: layoutBtn.implicitHeight
-          Button {
-            id: layoutBtn
-            anchors.fill: parent
-            text: modelData.label
-            bordered: true
-            active: root.isActiveLayout(modelData.id)
-            selected: root.isActiveLayout(modelData.id)
-            hasCursor: root.cursorHere("layout", modelData.id)
-            foreground: root.ink
-            fontFamily: root.fontFamily
-            enabled: root.controlsEnabled
-            onClicked: if (root.service) root.service.setLayout(modelData.id)
-            onHovered: function(isHovered) { if (isHovered) root.pointCursor("layout", modelData.id) }
-            Component.onCompleted: root.rememberCursor("layout", modelData.id, this)
-          }
-          Rectangle {
-            anchors.fill: parent
-            visible: !root.controlsEnabled
-            color: "transparent"
-            border.width: 1
-            border.color: root.ink
-            radius: Style.cornerRadius
-          }
+          text: modelData.label
+          bordered: true
+          active: root.isActiveLayout(modelData.id)
+          selected: root.isActiveLayout(modelData.id)
+          hasCursor: root.cursorHere("layout", modelData.id)
+          foreground: root.ink
+          fontFamily: root.fontFamily
+          enabled: root.controlsEnabled
+          onClicked: if (root.service) root.service.setLayout(modelData.id)
+          Component.onCompleted: root.rememberCursor("layout", modelData.id, this)
         }
       }
     }
 
     PanelSectionHeader {
       visible: root.layout.family === "single" || root.layout.family === "unknown"
-      text: "INPUT"
+      text: root.applying("input") ? "INPUT  ·  Applying…" : "INPUT"
       foreground: root.ink
       color: root.ink
       fontFamily: root.fontFamily
@@ -567,46 +601,32 @@ ColumnLayout {
       spacing: Style.space(6)
       Repeater {
         model: root.inputButtons
-        Item {
+        Button {
           required property var modelData
-          implicitWidth: inputBtn.implicitWidth
-          implicitHeight: inputBtn.implicitHeight
-          Button {
-            id: inputBtn
-            text: modelData.label
-            bordered: true
-            active: root.singleInputActive(modelData.raw)
-            selected: root.singleInputActive(modelData.raw)
-            hasCursor: root.cursorHere("input", modelData.id)
-            foreground: root.ink
-            fontFamily: root.fontFamily
-            enabled: root.controlsEnabled
-            onClicked: if (root.service) root.service.setInput(modelData.id)
-            onHovered: function(isHovered) { if (isHovered) root.pointCursor("input", modelData.id) }
-            Component.onCompleted: root.rememberCursor("input", modelData.id, this)
-          }
-          Rectangle {
-            anchors.fill: parent
-            visible: !root.controlsEnabled
-            color: "transparent"
-            border.width: 1
-            border.color: root.ink
-            radius: Style.cornerRadius
-          }
+          text: modelData.label
+          bordered: true
+          active: root.singleInputActive(modelData.raw)
+          selected: root.singleInputActive(modelData.raw)
+          hasCursor: root.cursorHere("input", modelData.id)
+          foreground: root.ink
+          fontFamily: root.fontFamily
+          enabled: root.controlsEnabled
+          onClicked: if (root.service) root.service.setInput(modelData.id)
+          Component.onCompleted: root.rememberCursor("input", modelData.id, this)
         }
       }
     }
 
     Repeater {
-      model: root.layout.panes || []
+      model: paneModel
       ColumnLayout {
         id: paneCol
-        required property string modelData
-        readonly property string paneId: modelData
+        required property string paneId
+        visible: root.paneVisible(paneCol.paneId)
         Layout.fillWidth: true
         spacing: Style.space(6)
         PanelSectionHeader {
-          text: root.paneTitle(paneCol.paneId) + "  ·  " + root.paneSourceLabel(paneCol.paneId)
+          text: root.paneTitle(paneCol.paneId) + "  ·  " + root.paneSourceLabel(paneCol.paneId) + (root.applying("pane-input:" + paneCol.paneId) ? "  ·  Applying…" : "")
           foreground: root.ink
           color: root.ink
           fontFamily: root.fontFamily
@@ -616,32 +636,18 @@ ColumnLayout {
           spacing: Style.space(6)
           Repeater {
             model: root.paneInputButtons
-            Item {
+            Button {
               required property var modelData
-              implicitWidth: paneBtn.implicitWidth
-              implicitHeight: paneBtn.implicitHeight
-              Button {
-                id: paneBtn
-                text: modelData.label
-                bordered: true
-                active: root.sourceActive(paneCol.paneId, modelData.raw)
-                selected: root.sourceActive(paneCol.paneId, modelData.raw)
-                hasCursor: root.cursorHere("pane", modelData.id, paneCol.paneId)
-                foreground: root.ink
-                fontFamily: root.fontFamily
-                enabled: root.controlsEnabled
-                onClicked: if (root.service) root.service.setPaneInput(paneCol.paneId, modelData.id)
-                onHovered: function(isHovered) { if (isHovered) root.pointCursor("pane", modelData.id, paneCol.paneId) }
-                Component.onCompleted: root.rememberCursor("pane", modelData.id, this, paneCol.paneId)
-              }
-              Rectangle {
-                anchors.fill: parent
-                visible: !root.controlsEnabled
-                color: "transparent"
-                border.width: 1
-                border.color: root.ink
-                radius: Style.cornerRadius
-              }
+              text: modelData.label
+              bordered: true
+              active: root.sourceActive(paneCol.paneId, modelData.raw)
+              selected: root.sourceActive(paneCol.paneId, modelData.raw)
+              hasCursor: root.cursorHere("pane", modelData.id, paneCol.paneId)
+              foreground: root.ink
+              fontFamily: root.fontFamily
+              enabled: root.controlsEnabled
+              onClicked: if (root.service) root.service.setPaneInput(paneCol.paneId, modelData.id)
+              Component.onCompleted: root.rememberCursor("pane", modelData.id, this, paneCol.paneId)
             }
           }
         }
@@ -650,7 +656,7 @@ ColumnLayout {
 
     PanelSectionHeader {
       visible: root.layout.family !== "single"
-      text: "PBP AUDIO"
+      text: root.applying("audio") ? "PBP AUDIO  ·  Applying…" : "PBP AUDIO"
       foreground: root.ink
       color: root.ink
       fontFamily: root.fontFamily
@@ -660,37 +666,22 @@ ColumnLayout {
       Layout.fillWidth: true
       spacing: Style.space(6)
       Repeater {
-        model: root.layout.family === "3pbp"
-          ? [{ id: "0", label: "Left" }, { id: "1", label: "Middle" }, { id: "2", label: "Right" }]
-          : (root.layout.family === "pip"
-            ? [{ id: "0", label: "Main" }, { id: "2", label: "PIP window" }]
-            : [{ id: "0", label: "Left" }, { id: "2", label: "Right" }])
-        Item {
-          required property var modelData
-          implicitWidth: audioBtn.implicitWidth
-          implicitHeight: audioBtn.implicitHeight
-          Button {
-            id: audioBtn
-            text: modelData.label
-            bordered: true
-            active: root.status && root.status.audio && String(root.status.audio.pane) === modelData.id
-            selected: root.status && root.status.audio && String(root.status.audio.pane) === modelData.id
-            hasCursor: root.cursorHere("audio", modelData.id)
-            foreground: root.ink
-            fontFamily: root.fontFamily
-            enabled: root.controlsEnabled
-            onClicked: if (root.service) root.service.setAudio(modelData.id)
-            onHovered: function(isHovered) { if (isHovered) root.pointCursor("audio", modelData.id) }
-            Component.onCompleted: root.rememberCursor("audio", modelData.id, this)
-          }
-          Rectangle {
-            anchors.fill: parent
-            visible: !root.controlsEnabled
-            color: "transparent"
-            border.width: 1
-            border.color: root.ink
-            radius: Style.cornerRadius
-          }
+        model: audioModel
+        Button {
+          required property string audioId
+          required property string leftLabel
+          required property string mainLabel
+          visible: root.audioVisible(audioId)
+          text: root.audioLabel(audioId, leftLabel, mainLabel)
+          bordered: true
+          active: root.status && root.status.audio && String(root.status.audio.pane) === audioId
+          selected: root.status && root.status.audio && String(root.status.audio.pane) === audioId
+          hasCursor: root.cursorHere("audio", audioId)
+          foreground: root.ink
+          fontFamily: root.fontFamily
+          enabled: root.controlsEnabled
+          onClicked: if (root.service) root.service.setAudio(audioId)
+          Component.onCompleted: root.rememberCursor("audio", audioId, this)
         }
       }
     }
@@ -702,7 +693,7 @@ ColumnLayout {
     spacing: Style.space(10)
 
     PanelSectionHeader {
-      text: "POWER"
+      text: root.applying("power") ? "POWER  ·  Applying…" : "POWER"
       foreground: root.ink
       color: root.ink
       fontFamily: root.fontFamily
@@ -710,59 +701,33 @@ ColumnLayout {
     RowLayout {
       Layout.fillWidth: true
       spacing: Style.space(8)
-      Item {
+      Button {
+        id: lightOff
         Layout.fillWidth: true
-        implicitHeight: lightOff.implicitHeight
-        Button {
-          id: lightOff
-          anchors.fill: parent
-          text: "Off"
-          bordered: true
-          active: root.lighting.power === 0
-          selected: root.lighting.power === 0
-          hasCursor: root.cursorHere("lightPower", "off")
-          foreground: root.ink
-          fontFamily: root.fontFamily
-          enabled: root.controlsEnabled && !root.lighting.coresync
-          onClicked: if (root.service) root.service.setLightPower("off")
-          onHovered: function(isHovered) { if (isHovered) root.pointCursor("lightPower", "off") }
-          Component.onCompleted: root.rememberCursor("lightPower", "off", this)
-        }
-        Rectangle {
-          anchors.fill: parent
-          visible: !(root.controlsEnabled && !root.lighting.coresync)
-          color: "transparent"
-          border.width: 1
-          border.color: root.ink
-          radius: Style.cornerRadius
-        }
+        text: root.lighting.coresync ? "Off  ·  locked" : "Off"
+        bordered: true
+        active: root.lighting.power === 0
+        selected: root.lighting.power === 0
+        hasCursor: root.cursorHere("lightPower", "off")
+        foreground: root.ink
+        fontFamily: root.fontFamily
+        enabled: root.controlsEnabled && !root.lighting.coresync
+        onClicked: if (root.service) root.service.setLightPower("off")
+        Component.onCompleted: root.rememberCursor("lightPower", "off", this)
       }
-      Item {
+      Button {
+        id: lightManual
         Layout.fillWidth: true
-        implicitHeight: lightManual.implicitHeight
-        Button {
-          id: lightManual
-          anchors.fill: parent
-          text: "Manual"
-          bordered: true
-          active: root.lighting.power === 1
-          selected: root.lighting.power === 1
-          hasCursor: root.cursorHere("lightPower", "manual")
-          foreground: root.ink
-          fontFamily: root.fontFamily
-          enabled: root.controlsEnabled && !root.lighting.coresync
-          onClicked: if (root.service) root.service.setLightPower("manual")
-          onHovered: function(isHovered) { if (isHovered) root.pointCursor("lightPower", "manual") }
-          Component.onCompleted: root.rememberCursor("lightPower", "manual", this)
-        }
-        Rectangle {
-          anchors.fill: parent
-          visible: !(root.controlsEnabled && !root.lighting.coresync)
-          color: "transparent"
-          border.width: 1
-          border.color: root.ink
-          radius: Style.cornerRadius
-        }
+        text: root.lighting.coresync ? "Manual  ·  locked" : "Manual"
+        bordered: true
+        active: root.lighting.power === 1
+        selected: root.lighting.power === 1
+        hasCursor: root.cursorHere("lightPower", "manual")
+        foreground: root.ink
+        fontFamily: root.fontFamily
+        enabled: root.controlsEnabled && !root.lighting.coresync
+        onClicked: if (root.service) root.service.setLightPower("manual")
+        Component.onCompleted: root.rememberCursor("lightPower", "manual", this)
       }
     }
     Text {
@@ -777,7 +742,7 @@ ColumnLayout {
     }
 
     PanelSectionHeader {
-      text: root.lighting.power === 1 ? "EFFECT" : "EFFECT  ·  n/a"
+      text: root.applying("effect") ? "EFFECT  ·  Applying…" : (root.lighting.power === 1 && !root.lighting.coresync ? "EFFECT" : "EFFECT  ·  n/a")
       foreground: root.ink
       color: root.ink
       fontFamily: root.fontFamily
@@ -788,41 +753,20 @@ ColumnLayout {
       columnSpacing: Style.space(8)
       rowSpacing: Style.space(8)
       Repeater {
-        model: [
-          { id: 0, label: "Aurora" },
-          { id: 1, label: "Aurora Rotation" },
-          { id: 2, label: "Comet" },
-          { id: 3, label: "Static" },
-          { id: 4, label: "Rainbow" },
-          { id: 5, label: "Breathing" }
-        ]
-        Item {
+        model: root.effectButtons
+        Button {
           required property var modelData
           Layout.fillWidth: true
-          implicitHeight: effectBtn.implicitHeight
-          Button {
-            id: effectBtn
-            anchors.fill: parent
-            text: modelData.label
-            bordered: true
-            active: root.lighting.effect === modelData.id
-            selected: root.lighting.effect === modelData.id
-            hasCursor: root.cursorHere("effect", String(modelData.id))
-            foreground: root.ink
-            fontFamily: root.fontFamily
-            enabled: root.lightingWritable
-            onClicked: if (root.service) root.service.setLightEffect(String(modelData.id))
-            onHovered: function(isHovered) { if (isHovered) root.pointCursor("effect", String(modelData.id)) }
-            Component.onCompleted: root.rememberCursor("effect", String(modelData.id), this)
-          }
-          Rectangle {
-            anchors.fill: parent
-            visible: !root.lightingWritable
-            color: "transparent"
-            border.width: 1
-            border.color: root.ink
-            radius: Style.cornerRadius
-          }
+          text: root.lightingWritable ? modelData.label : (modelData.label + "  ·  n/a")
+          bordered: true
+          active: root.lighting.effect === modelData.id
+          selected: root.lighting.effect === modelData.id
+          hasCursor: root.cursorHere("effect", String(modelData.id))
+          foreground: root.ink
+          fontFamily: root.fontFamily
+          enabled: root.lightingWritable
+          onClicked: if (root.service) root.service.setLightEffect(String(modelData.id))
+          Component.onCompleted: root.rememberCursor("effect", String(modelData.id), this)
         }
       }
     }
@@ -850,7 +794,7 @@ ColumnLayout {
           Rectangle {
             anchors.fill: parent
             anchors.margins: -2
-            visible: modelData.color === "#202020" || !root.colorControlsEnabled
+            visible: modelData.color === "#202020"
             color: "transparent"
             border.width: 1
             border.color: root.ink
@@ -861,7 +805,6 @@ ColumnLayout {
             enabled: root.colorControlsEnabled
             cursorShape: Qt.PointingHandCursor
             onClicked: if (root.service) root.service.setLightColor(String(parent.modelData.id))
-            onContainsMouseChanged: if (containsMouse) root.pointCursor("swatch", String(parent.modelData.id))
           }
           Component.onCompleted: root.rememberCursor("swatch", String(modelData.id), this)
         }
@@ -870,29 +813,16 @@ ColumnLayout {
     RowLayout {
       Layout.fillWidth: true
       spacing: Style.space(8)
-      Item {
-        implicitWidth: colorMinus.implicitWidth
-        implicitHeight: colorMinus.implicitHeight
-        Button {
-          id: colorMinus
-          text: "−"
-          bordered: true
-          foreground: root.ink
-          fontFamily: root.fontFamily
-          enabled: root.colorControlsEnabled
-          hasCursor: root.cursorHere("slider", "color")
-          onClicked: root.nudgeColor(-1)
-          onHovered: function(isHovered) { if (isHovered) root.pointCursor("slider", "color") }
-          Component.onCompleted: root.rememberCursor("slider", "color", this)
-        }
-        Rectangle {
-          anchors.fill: parent
-          visible: !root.colorControlsEnabled
-          color: "transparent"
-          border.width: 1
-          border.color: root.ink
-          radius: Style.cornerRadius
-        }
+      Button {
+        id: colorMinus
+        text: root.colorControlsEnabled ? "−" : "n/a"
+        bordered: true
+        foreground: root.ink
+        fontFamily: root.fontFamily
+        enabled: root.colorControlsEnabled
+        hasCursor: root.cursorHere("slider", "color")
+        onClicked: root.nudgeColor(-1)
+        Component.onCompleted: root.rememberCursor("slider", "color", this)
       }
       PanelSlider {
         Layout.fillWidth: true
@@ -907,27 +837,14 @@ ColumnLayout {
           if (root.colorControlsEnabled && root.service) root.service.setLightColor(String(Math.round(v)))
         }
       }
-      Item {
-        implicitWidth: colorPlus.implicitWidth
-        implicitHeight: colorPlus.implicitHeight
-        Button {
-          id: colorPlus
-          text: "+"
-          bordered: true
-          foreground: root.ink
-          fontFamily: root.fontFamily
-          enabled: root.colorControlsEnabled
-          onClicked: root.nudgeColor(1)
-          onHovered: function(isHovered) { if (isHovered) root.pointCursor("slider", "color") }
-        }
-        Rectangle {
-          anchors.fill: parent
-          visible: !root.colorControlsEnabled
-          color: "transparent"
-          border.width: 1
-          border.color: root.ink
-          radius: Style.cornerRadius
-        }
+      Button {
+        id: colorPlus
+        text: root.colorControlsEnabled ? "+" : "n/a"
+        bordered: true
+        foreground: root.ink
+        fontFamily: root.fontFamily
+        enabled: root.colorControlsEnabled
+        onClicked: root.nudgeColor(1)
       }
     }
     Text {
@@ -936,7 +853,7 @@ ColumnLayout {
       wrapMode: Text.WordWrap
       textFormat: Text.PlainText
       text: root.lighting.power === 1
-        ? "Lighting color is n/a for this effect. Comet, Static, and Breathing use a single color."
+        ? "Lighting color is n/a for this effect. Pick a color to switch to Static, or use Comet, Static, and Breathing."
         : "Lighting color is n/a until Core Lighting is set to Manual."
       color: root.ink
       font.family: root.fontFamily
