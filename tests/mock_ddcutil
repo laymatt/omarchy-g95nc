@@ -6,27 +6,38 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 STATE = Path(os.environ.get("MOCK_DDCUTIL_STATE", "/tmp/g95nc-mock-state.json"))
 LOG = Path(os.environ.get("MOCK_DDCUTIL_LOG", "/tmp/g95nc-mock-log.jsonl"))
 DETECT = os.environ.get("MOCK_DDCUTIL_DETECT", "")
 FAIL = os.environ.get("MOCK_DDCUTIL_FAIL", "")
+FAIL_TIMES = int(os.environ.get("MOCK_DDCUTIL_FAIL_TIMES", "0") or 0)
+FAIL_AFTER_WRITE = os.environ.get("MOCK_DDCUTIL_FAIL_AFTER_WRITE", "")
+HOLD_MS = int(os.environ.get("MOCK_DDCUTIL_HOLD_MS", "0") or 0)
 
 
 def load_state() -> dict:
     if STATE.is_file():
-        return json.loads(STATE.read_text(encoding="utf-8"))
-    return {
-        "e2": 0x3900,
-        "e3": 0x1000,
-        "e8": 0x00,
-        "60": 0x0F,
-        "f8": 0x01,
-        "f9": 0x03,
-        "fa": 0x08,
-        "layout_cmd": 0x00,
-    }
+        data = json.loads(STATE.read_text(encoding="utf-8"))
+    else:
+        data = {}
+    data.setdefault("e2", 0x3900)
+    data.setdefault("e3", 0x1000)
+    data.setdefault("e8", 0x00)
+    data.setdefault("60", 0x0F)
+    data.setdefault("f8", 0x01)
+    data.setdefault("f9", 0x03)
+    data.setdefault("fa", 0x08)
+    data.setdefault("layout_cmd", 0x00)
+    data.setdefault("left", 0x10)
+    data.setdefault("middle", 0x01)
+    data.setdefault("right", 0x00)
+    data.setdefault("fail_remaining", FAIL_TIMES)
+    data.setdefault("writes", 0)
+    data.setdefault("gone_reads", 0)
+    return data
 
 
 def save_state(state: dict) -> None:
@@ -90,10 +101,123 @@ DETECT_MODEL_FALLBACK = """Display 1
    Monitor:             SAM:Odyssey G95NC:LS57CG952NNXZA
 """
 
+DETECT_SKIP_BLOCKS = """Invalid display
+   I2C bus:  /dev/i2c-4
+   DRM connector:           card1-DP-9
+   EDID synopsis:
+      Mfg id:               SAM
+      Model:                Odyssey G95NC
+      Product code:         29819  (0x747b)
+   DDC communication failed
+
+Busy
+   I2C bus:  /dev/i2c-5
+   Mfg id:               SAM
+   Model:                Odyssey G95NC
+
+Phantom display
+   I2C bus:  /dev/i2c-6
+   Mfg id:               SAM
+   Model:                Odyssey G95NC
+   Product code:         29819  (0x747b)
+
+Removed display
+   I2C bus:  /dev/i2c-8
+   Mfg id:               SAM
+   Model:                Odyssey G95NC
+
+Display 1
+   I2C bus:  /dev/i2c-3
+   DRM connector:           card1-HDMI-A-1
+   EDID synopsis:
+      Mfg id:               DEL
+      Model:                U2720Q
+      Product code:         16724  (0x4154)
+      Serial number:        ABC123
+   VCP version:         2.1
+
+Display 2
+   I2C bus:  /dev/i2c-9
+   DRM connector:           card1-DP-3
+   EDID synopsis:
+      Mfg id:               SAM
+      Model:                Odyssey G95NC
+      Product code:         29819  (0x747b)
+      Serial number:        H4ZN999
+   DDC communication failed
+
+Display 3
+   I2C bus:  /dev/i2c-7
+   DRM connector:           card1-DP-2
+   EDID synopsis:
+      Mfg id:               SAM
+      Model:                Odyssey G95NC
+      Product code:         29819  (0x747b)
+      Serial number:        H4ZN123
+   VCP version:         2.2
+"""
+
+DETECT_BUS_11_G95NC = """Display 1
+   I2C bus:  /dev/i2c-11
+   DRM connector:           card1-DP-1
+   EDID synopsis:
+      Mfg id:               SAM
+      Model:                Odyssey G95NC
+      Product code:         29819  (0x747b)
+      Serial number:        H4ZN123
+   VCP version:         2.2
+"""
+
+DETECT_BUS_5_G95NC = """Display 1
+   I2C bus:  /dev/i2c-5
+   DRM connector:           card1-DP-1
+   EDID synopsis:
+      Mfg id:               SAM
+      Model:                Odyssey G95NC
+      Product code:         29819  (0x747b)
+   VCP version:         2.2
+"""
+
+DETECT_BUS_9_G95NC = """Display 1
+   I2C bus:  /dev/i2c-9
+   DRM connector:           card1-DP-1
+   EDID synopsis:
+      Mfg id:               SAM
+      Model:                Odyssey G95NC
+      Product code:         29819  (0x747b)
+   VCP version:         2.2
+"""
+
+
+def packed_e3(state: dict) -> int:
+    layout = int(state.get("layout_cmd") or 0)
+    left = int(state.get("left") or 0)
+    middle = int(state.get("middle") or 0)
+    right = int(state.get("right") or 0)
+    # Real getvcp E3 returns status markers, not a packed left/right pair:
+    # high byte 0x10 in 2-way / PIP, 0xC0 in 3PBP. Low bytes are not a
+    # reliable per-pane source map, so tests must not treat 0x10xx as Left=DP.
+    if layout in {0x06, 0x07, 0x08, 0x09}:
+        return (0xC0 << 8) | (middle & 0xFF)
+    if layout in {0x01, 0x03, 0x04, 0x05, 0x10}:
+        return (0x10 << 8) | (right & 0xFF)
+    return ((left & 0xFF) << 8) | (right & 0xFF)
+
+
+def maybe_fail_transient(state: dict) -> bool:
+    remaining = int(state.get("fail_remaining") or 0)
+    if remaining > 0:
+        state["fail_remaining"] = remaining - 1
+        save_state(state)
+        return True
+    return False
+
 
 def main() -> int:
     argv = sys.argv[1:]
     log(argv)
+    if HOLD_MS > 0:
+        time.sleep(HOLD_MS / 1000.0)
 
     if FAIL == "missing":
         print("ddcutil: command not found", file=sys.stderr)
@@ -106,18 +230,42 @@ def main() -> int:
             print("VCP code 0xe2 (Manufacturer Specific): Unsupported feature code", file=sys.stderr)
             return 1
 
+    state = load_state()
+    if FAIL == "busy" or maybe_fail_transient(state):
+        print("Display not found: DDCRC_LOCKED Device or resource busy", file=sys.stderr)
+        return 1
+
     if "detect" in argv:
+        if FAIL_AFTER_WRITE and int(state.get("writes") or 0) > 0 and int(state.get("gone_reads") or 0) > 0:
+            state["gone_reads"] = int(state["gone_reads"]) - 1
+            save_state(state)
+            sys.stdout.write(DETECT_NONE)
+            return 0
         if DETECT == "none":
             sys.stdout.write(DETECT_NONE)
         elif DETECT == "fallback":
             sys.stdout.write(DETECT_MODEL_FALLBACK)
+        elif DETECT == "skip":
+            sys.stdout.write(DETECT_SKIP_BLOCKS)
+        elif DETECT == "bus11":
+            sys.stdout.write(DETECT_BUS_11_G95NC)
+        elif DETECT == "bus5":
+            sys.stdout.write(DETECT_BUS_5_G95NC)
+        elif DETECT == "bus9":
+            sys.stdout.write(DETECT_BUS_9_G95NC)
         elif DETECT:
             sys.stdout.write(Path(DETECT).read_text(encoding="utf-8") if Path(DETECT).is_file() else DETECT)
         else:
             sys.stdout.write(DETECT_G95NC)
         return 0
 
-    state = load_state()
+    if FAIL_AFTER_WRITE and int(state.get("writes") or 0) > 0 and int(state.get("gone_reads") or 0) > 0:
+        if "getvcp" in argv:
+            state["gone_reads"] = int(state["gone_reads"]) - 1
+            save_state(state)
+            print("Display not found", file=sys.stderr)
+            return 1
+
     if "getvcp" in argv:
         code = parse_int(argv[argv.index("getvcp") + 1])
         key = f"{code:02x}"
@@ -126,7 +274,7 @@ def main() -> int:
         if field is None:
             print(f"Unsupported feature code 0x{code:02x}", file=sys.stderr)
             return 1
-        current = int(state[field])
+        current = packed_e3(state) if code == 0xE3 else int(state[field])
         maximum = 0xFFFF if code in {0xE2, 0xE3} else 0x33
         if "--terse" in argv:
             print(f"VCP {key.upper()} C {current} {maximum}")
@@ -161,6 +309,14 @@ def main() -> int:
                 }.get(cmd, 0x3900)
                 state["e2"] = status
         elif code == 0xE3:
+            pane = (value >> 8) & 0xFF
+            source = value & 0xFF
+            if pane == 0x00:
+                state["left"] = source
+            elif pane == 0x01:
+                state["middle"] = source
+            elif pane == 0x02:
+                state["right"] = source
             state["e3"] = value
         elif code == 0xE8:
             state["e8"] = value & 0xFF
@@ -172,6 +328,12 @@ def main() -> int:
             state["f9"] = value & 0xFF
         elif code == 0xFA:
             state["fa"] = value & 0xFF
+        state["writes"] = int(state.get("writes") or 0) + 1
+        if FAIL_AFTER_WRITE:
+            try:
+                state["gone_reads"] = int(FAIL_AFTER_WRITE)
+            except ValueError:
+                state["gone_reads"] = 2
         save_state(state)
         return 0
 

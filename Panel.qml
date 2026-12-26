@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import Quickshell
 import qs.Commons
 import qs.Commons as Commons
@@ -47,11 +48,12 @@ Panel {
     if (family === "2pbp") return "2PBP"
     if (family === "3pbp") return "3PBP"
     if (family === "pip") return "PIP"
-    if (family === "single") return "1"
+    if (family === "single") return "Single"
     return ""
   }
   readonly property string tooltip: {
     if (!service) return "G95NC: starting"
+    if (service.writeError) return "G95NC: " + service.writeError
     if (service.lastError) return "G95NC: " + service.lastError
     return "G95NC · " + (service.layoutLabel || "Unknown")
   }
@@ -72,7 +74,6 @@ Panel {
       bar: root.bar
       text: root.glyph
       tooltipText: root.tooltip
-      opacity: root.service && root.service.ready ? 1 : 0.55
       active: root.opened
       onPressed: function(b) { root.toggle() }
     }
@@ -98,7 +99,7 @@ Panel {
     open: root.opened
     focusTarget: keys
     contentWidth: panel.fittedContentWidth(Style.space(460))
-    contentHeight: panel.fittedContentHeight(body.implicitHeight, Style.space(820))
+    contentHeight: panel.fittedContentHeight(Math.min(body.implicitHeight, Style.space(820)), Style.space(820))
 
     PanelKeyCatcher {
       id: keys
@@ -106,25 +107,42 @@ Panel {
       blocked: body.typing
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
+      onMoveRequested: function(dx, dy) {
+        body.moveCursor(dx, dy)
+        body.revealCursor()
+      }
+      onActivateRequested: if (body.cursorActive) body.activateCursor()
       onTextKey: function(text) {
         if (text === "1") body.tab = "layouts"
         else if (text === "2") body.tab = "lighting"
       }
 
-      PopupBody {
-        id: body
-        width: parent.width
-        bar: root.bar
-        service: root.service
-        opened: root.opened
-        onCloseRequested: root.close()
+      Flickable {
+        id: flick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: body.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        interactive: contentHeight > height
+        ScrollBar.vertical: ScrollBar { policy: flick.interactive ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
+
+        PopupBody {
+          id: body
+          width: flick.width
+          bar: root.bar
+          service: root.service
+          opened: root.opened
+          flickable: flick
+        }
       }
     }
   }
 
   onOpenedChanged: {
     if (opened && service) {
-      service.diagnose()
+      body.cursorActive = false
       service.refresh()
     }
   }
