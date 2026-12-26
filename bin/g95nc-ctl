@@ -865,7 +865,7 @@ def valid_pane_source(value: int | None) -> bool:
 
 
 def decode_pane_sources(raw: int | None, layout: dict[str, Any]) -> dict[str, Any]:
-    result = {"raw": raw, "left": None, "middle": None, "right": None, "labels": {}}
+    result = {"raw": raw, "left": None, "middle": None, "right": None, "labels": {}, "live": False, "estimated": False}
     if raw is None:
         return result
     high = (raw >> 8) & 0xFF
@@ -881,6 +881,8 @@ def decode_pane_sources(raw: int | None, layout: dict[str, Any]) -> dict[str, An
     if high in {0x10, 0xC0}:
         result["marker"] = "2pbp" if high == 0x10 else "3pbp"
         result["labels"] = {}
+        result["live"] = False
+        result["estimated"] = True
         return result
 
     # Command / last-write form: (pane << 8) | source. High byte 0x00/0x01/0x02
@@ -911,6 +913,8 @@ def decode_pane_sources(raw: int | None, layout: dict[str, Any]) -> dict[str, An
         for pane in ("left", "middle", "right")
         if result[pane] is not None
     }
+    result["live"] = True
+    result["estimated"] = False
     return result
 
 
@@ -1144,6 +1148,9 @@ class Controller:
             for pane in ("left", "middle", "right")
             if panes.get(pane) is not None
         }
+        estimated = bool(panes.get("marker"))
+        panes["estimated"] = estimated
+        panes["live"] = pane_raw is not None and not estimated
         return {
             "ok": diagnostics["ok"] or fw.get("vcpSupported") is True,
             "monitor": monitor,
@@ -1151,6 +1158,8 @@ class Controller:
             "firmware": fw,
             "layout": layout,
             "paneSources": panes,
+            "paneSourcesLive": panes["live"],
+            "paneSourcesEstimated": estimated,
             "lastTwoWay": cfg.get("lastTwoWay"),
             "audio": {
                 "raw": audio,

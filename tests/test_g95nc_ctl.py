@@ -532,6 +532,84 @@ class CtlTest(unittest.TestCase):
         saved = json.loads(cfg.read_text(encoding="utf-8"))
         self.assertEqual(saved["bus"], 7)
 
+        proc = self.run_ctl("config", "--set-bus", "0", "--json", extra_env={"G95NC_CONFIG": str(cfg)}, check=True)
+        data = self.json_out(proc)
+        self.assertEqual(data["config"]["bus"], 0)
+        saved = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved["bus"], 0)
+
+    def test_e3_marker_keeps_raw_and_estimated_metadata(self) -> None:
+        two = CTL_MOD.decode_pane_sources(0x1001, {"family": "2pbp"})
+        self.assertEqual(two["raw"], 0x1001)
+        self.assertEqual(two.get("marker"), "2pbp")
+        self.assertIsNone(two["left"])
+        self.assertNotEqual(two["left"], 0x10)
+        self.assertFalse(two.get("live"))
+        self.assertTrue(two.get("estimated"))
+
+        three = CTL_MOD.decode_pane_sources(0xC010, {"family": "3pbp"})
+        self.assertEqual(three["raw"], 0xC010)
+        self.assertEqual(three.get("marker"), "3pbp")
+        self.assertIsNone(three["left"])
+        self.assertFalse(three.get("live"))
+        self.assertTrue(three.get("estimated"))
+
+        live = CTL_MOD.decode_pane_sources(0x0010, {"family": "2pbp"})
+        self.assertEqual(live["left"], 0x00)
+        self.assertEqual(live["right"], 0x10)
+        self.assertTrue(live.get("live"))
+        self.assertFalse(live.get("estimated"))
+
+        self.state.write_text(json.dumps({
+            "e2": 0x3901, "e3": 0x1001, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 3, "fa": 8, "layout_cmd": 0x01,
+            "left": 0x10, "middle": 0x01, "right": 0x00,
+        }), encoding="utf-8")
+        proc = self.run_ctl("status", "--json", extra_env={"MOCK_DDCUTIL_TERSE": "live"}, check=True)
+        data = self.json_out(proc)
+        panes = data["paneSources"]
+        self.assertEqual(panes["raw"], 0x1001)
+        self.assertEqual(panes.get("marker"), "2pbp")
+        self.assertIsNone(panes["left"])
+        self.assertNotEqual(panes.get("left"), 0x10)
+        self.assertFalse(data.get("paneSourcesLive"))
+        self.assertTrue(data.get("paneSourcesEstimated"))
+        self.assertFalse(panes.get("live"))
+        self.assertTrue(panes.get("estimated"))
+
+        cfg = self.dir / "panes.json"
+        cfg.write_text(json.dumps({"paneSources": {"left": 0x10, "right": 0x00}}), encoding="utf-8")
+        proc = self.run_ctl(
+            "status", "--json",
+            extra_env={"G95NC_CONFIG": str(cfg), "MOCK_DDCUTIL_TERSE": "live"},
+            check=True,
+        )
+        data = self.json_out(proc)
+        panes = data["paneSources"]
+        self.assertEqual(panes["raw"], 0x1001)
+        self.assertEqual(panes["left"], 0x10)
+        self.assertEqual(panes["labels"]["left"], "DisplayPort")
+        self.assertFalse(data.get("paneSourcesLive"))
+        self.assertTrue(data.get("paneSourcesEstimated"))
+
+    def test_qml_audit_contracts(self) -> None:
+        service = (ROOT / "Service.qml").read_text(encoding="utf-8")
+        popup = (ROOT / "ui" / "PopupBody.qml").read_text(encoding="utf-8")
+        self.assertIn("property bool mutating", service)
+        self.assertIn("property bool polling", service)
+        self.assertIn("syncBusyFlags", service)
+        self.assertIn("mutateAttempt", service)
+        self.assertIn("interval: 600", service)
+        self.assertIn('errCode === "busy"', service)
+        self.assertIn("hasGoodStatus", service)
+        self.assertIn("controlsEnabled: !!(service && !service.mutating)", popup)
+        self.assertNotIn("controlsEnabled: !!(service && !service.busy)", popup)
+        self.assertIn("colorHintVisible", popup)
+        self.assertIn("last set", popup)
+        apply_bus = popup.split("function applyBus", 1)[-1].split("function nudgeColor", 1)[0]
+        self.assertNotIn("n > 0", apply_bus)
+        self.assertIn("persistBus(n)", apply_bus)
+
     def test_parse_live_ddcutil_terse_cnc_and_snc(self) -> None:
         cases = (
             (0xF8, "VCP F8 CNC x00 x11 x00 x01", 0x0001, 0x0011),

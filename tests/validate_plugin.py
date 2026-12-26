@@ -107,11 +107,20 @@ def check_qml_syntax(path: Path) -> None:
     if rel.endswith("Panel.qml") and "Flickable" not in text:
         fail("Panel.qml must wrap the popover body in a Flickable")
     if rel.endswith("PopupBody.qml"):
-        for needle in ("hasCursor", "PanelSlider", "writeError", "2-way (last used)", "PIP WINDOW", "ensureCursorVisible", "clampCursor", "colorApplicable", "colorControlsEnabled", "Color  ·  n/a"):
+        for needle in ("hasCursor", "PanelSlider", "writeError", "2-way (last used)", "PIP WINDOW", "ensureCursorVisible", "clampCursor", "colorApplicable", "colorControlsEnabled", "Color  ·  n/a", "service.mutating", "colorHintVisible", "last set", "paneSourcesEstimated"):
             if needle not in text:
                 fail(f"ui/PopupBody.qml missing {needle}")
         if "Number(root.lighting.color || 0)" in text:
             fail("ui/PopupBody.qml still binds the color slider through lighting.color || 0")
+        if "controlsEnabled: !!(service && !service.busy)" in text:
+            fail("ui/PopupBody.qml still gates controls on service.busy")
+        if "!service.mutating" not in text:
+            fail("ui/PopupBody.qml must gate interactive controls on !service.mutating")
+        if "visible: !root.colorControlsEnabled" in text and "colorHintVisible" not in text:
+            fail("ui/PopupBody.qml color n/a hint must not depend on mutating/controlsEnabled")
+        apply_bus = text.split("function applyBus", 1)[-1].split("function nudgeColor", 1)[0]
+        if "n > 0" in apply_bus:
+            fail("ui/PopupBody.qml applyBus must allow 0 or empty to restore auto-detect")
         if "VCP 0x" in text or "SAM / 0x747B" in text or "BUS n" in text or "`ddcutil" in text:
             fail("ui/PopupBody.qml still exposes hardware jargon in user-facing strings")
         if "v !== null && v !== undefined" not in text:
@@ -124,12 +133,25 @@ def check_qml_syntax(path: Path) -> None:
             if "color: root.ink" not in snippet:
                 fail("every PanelSectionHeader must set color: root.ink")
     if rel.endswith("Service.qml"):
-        for needle in ("writeError", "onRunningChanged", "watchdog", "pendingAction", "lastTwoWay", "watchdogMs", "normalizeLighting", "colorApplicable"):
+        for needle in ("writeError", "onRunningChanged", "watchdog", "pendingAction", "lastTwoWay", "watchdogMs", "normalizeLighting", "colorApplicable", "mutating", "polling", "syncBusyFlags", "mutateAttempt", "mutateRetry"):
             if needle not in text:
                 fail(f"Service.qml missing {needle}")
         set_layout = text.split("function setLayout", 1)[-1].split("function setPaneInput", 1)[0]
         if "lastTwoWay" in set_layout:
             fail("Service.qml must not set lastTwoWay before a layout write succeeds")
+        apply_status = text.split("function applyStatus", 1)[-1].split("function hasGoodStatus", 1)[0]
+        if "function hasGoodStatus" in text:
+            apply_status = text.split("function applyStatus", 1)[-1].split("function normalizeLighting", 1)[0]
+        if 'errCode === "busy"' not in apply_status and 'parsed.code === "busy"' not in apply_status:
+            fail("Service.qml applyStatus must ignore transient busy polls")
+        if "hasGoodStatus" not in text:
+            fail("Service.qml must preserve the last good status on ok === false")
+        apply_settings = text.split("function applySettings", 1)[-1].split("function persistBus", 1)[0]
+        if 'busText === "0"' not in apply_settings and "nextBus" not in apply_settings:
+            fail("Service.qml applySettings must allow bus 0 or empty to restore auto-detect")
+        persist_bus = text.split("function persistBus", 1)[-1].split("function ctlArgs", 1)[0]
+        if "n > 0" in persist_bus:
+            fail("Service.qml persistBus must allow clearing the bus override with 0")
     if rel.endswith("Panel.qml"):
         for needle in ("onMoveRequested", "onActivateRequested", "Single"):
             if needle not in text:

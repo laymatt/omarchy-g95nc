@@ -21,8 +21,15 @@ ColumnLayout {
   readonly property var layout: status && status.layout ? status.layout : ({ family: "unknown", panes: [], label: "Unknown" })
   readonly property var lighting: status && status.lighting ? status.lighting : ({})
   readonly property var paneSources: status && status.paneSources ? status.paneSources : ({})
-  readonly property bool controlsEnabled: !!(service && !service.busy)
+  readonly property bool controlsEnabled: !!(service && !service.mutating)
   readonly property bool lightingWritable: controlsEnabled && lighting.power === 1 && !lighting.coresync
+  readonly property bool paneSourcesEstimated: !!(status && (status.paneSourcesEstimated === true || (status.paneSources && status.paneSources.estimated === true)))
+  readonly property bool colorHintVisible: {
+    if (!root.status) return false
+    if (root.lighting.coresync) return false
+    if (root.lighting.power !== 1) return true
+    return root.lighting.colorApplicable === false || !root.colorApplicable
+  }
   readonly property bool colorApplicable: {
     if (root.lighting.colorApplicable === false) return false
     var current = root.lighting.color
@@ -168,14 +175,20 @@ ColumnLayout {
 
   function paneSourceLabel(paneId) {
     var labels = root.paneSources.labels || ({})
-    if (labels[paneId]) return labels[paneId]
-    var raw = root.paneSources[paneId]
-    if (raw === null || raw === undefined) return "n/a"
-    if (raw === 0x10) return "DisplayPort"
-    if (raw === 0x00) return "HDMI 1"
-    if (raw === 0x01) return "HDMI 2"
-    if (raw === 0x02) return "HDMI 3"
-    return "n/a"
+    var label = ""
+    if (labels[paneId]) label = labels[paneId]
+    else {
+      var raw = root.paneSources[paneId]
+      if (raw === null || raw === undefined) return "n/a"
+      if (raw === 0x10) label = "DisplayPort"
+      else if (raw === 0x00) label = "HDMI 1"
+      else if (raw === 0x01) label = "HDMI 2"
+      else if (raw === 0x02) label = "HDMI 3"
+      else return "n/a"
+    }
+    if (root.paneSourcesEstimated && label !== "n/a")
+      return label + " · last set"
+    return label
   }
 
   function sourceActive(paneId, raw) {
@@ -339,14 +352,18 @@ ColumnLayout {
   }
 
   function applyBus() {
-    var n = parseInt(root.busDraft, 10)
-    if (root.service && n > 0) {
-      if (typeof root.service.persistBus === "function") root.service.persistBus(n)
-      else {
-        root.service.bus = n
-        root.service.diagnose()
-        root.service.refresh()
-      }
+    if (!root.service) return
+    var text = String(root.busDraft || "").trim()
+    var n = 0
+    if (text !== "") {
+      n = parseInt(text, 10)
+      if (!isFinite(n) || n < 0) return
+    }
+    if (typeof root.service.persistBus === "function") root.service.persistBus(n)
+    else {
+      root.service.bus = n
+      root.service.diagnose()
+      root.service.refresh()
     }
   }
 
@@ -366,7 +383,7 @@ ColumnLayout {
       if (!root.service) return "Starting…"
       var bits = [String(root.layout.label || "Unknown")]
       if (root.service.pendingAction) bits.push(root.service.pendingAction)
-      else if (root.service.busy) bits.push("Working…")
+      else if (root.service.mutating) bits.push("Working…")
       if (root.twoWayUnknown()) bits.push("2-way split")
       return bits.join(" · ")
     }
@@ -428,7 +445,7 @@ ColumnLayout {
       Layout.fillWidth: true
       wrapMode: Text.WordWrap
       textFormat: Text.PlainText
-      text: "If auto-detect misses the panel, enter the I2C bus number from the display list."
+      text: "If auto-detect misses the panel, enter the I2C bus number from the display list. Enter 0 to return to auto-detect."
       color: root.ink
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -441,7 +458,7 @@ ColumnLayout {
         Layout.fillWidth: true
         foreground: root.ink
         font.family: root.fontFamily
-        placeholderText: "Bus number"
+        placeholderText: "Bus number or 0 for auto"
         text: root.busDraft
         onTextEdited: root.busDraft = text
       }
@@ -914,7 +931,7 @@ ColumnLayout {
       }
     }
     Text {
-      visible: !root.colorControlsEnabled
+      visible: root.colorHintVisible
       Layout.fillWidth: true
       wrapMode: Text.WordWrap
       textFormat: Text.PlainText
