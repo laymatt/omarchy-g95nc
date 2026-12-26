@@ -88,7 +88,7 @@ omarchy-shell laymatt.g95nc layout 5050
 
 ## Troubleshooting
 
-- **Monitor not detected.** Run `ddcutil detect` and look for the Odyssey G95NC. Then `g95nc-ctl --bus <N> detect` or set the widget's I2C bus override. If that bus is a different monitor, pass `--force` only when you are sure it is the G95NC. Product codes also appear as `0x7476` (DP), `0x747A` (PBP), and `0x73D0` (HDMI); model-name fallback covers those.
+- **Monitor not detected.** Run `ddcutil detect` and look for the Odyssey G95NC. Then `g95nc-ctl --bus <N> detect` or set the widget's I2C bus override. If that bus is a different monitor, pass `--force` only when you are sure it is the G95NC. Product codes also appear as `0x7476` (DP), `0x747A` (PBP), `0x73D0` (HDMI), and `0x73D3` / `SAM73D3`; model-name fallback covers those.
 - **Firmware below 1009.2.** `getvcp E2` returns unsupported. Flash `1009.2`. PBP/PIP writes will not work until then.
 - **Permission denied on `/dev/i2c-*`.** Load `i2c-dev` and add your user to the `i2c` group.
 - **US `0x02` quirk.** Never send `setvcp E2 0x02`. This plugin refuses that value.

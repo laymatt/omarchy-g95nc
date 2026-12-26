@@ -148,6 +148,8 @@ Item {
       root.barGlyph = glyphFor(root.layoutFamily)
       if (parsed.diagnostics) root.diagnostics = parsed.diagnostics
       parsed.paneSources = root.mergePaneSources(parsed.paneSources)
+      if (parsed.lighting)
+        parsed.lighting = root.normalizeLighting(parsed.lighting)
       root.status = parsed
       if (parsed.lastTwoWay) root.lastTwoWay = String(parsed.lastTwoWay)
       if (layout.command === 0x03) root.lastTwoWay = "5050"
@@ -159,6 +161,26 @@ Item {
       root.ready = false
       root.pendingAction = ""
     }
+  }
+
+  function normalizeLighting(lighting) {
+    var next = ({})
+    var src = lighting || ({})
+    for (var key in src)
+      next[key] = src[key]
+    var power = next.power === null || next.power === undefined ? null : Number(next.power)
+    var effect = next.effect === null || next.effect === undefined ? null : Number(next.effect)
+    var rawColor = next.color
+    var colorNum = (rawColor === null || rawColor === undefined || rawColor === "") ? NaN : Number(rawColor)
+    // 0xFA returns 0xFD (253) while a multi-color effect such as Aurora is
+    // active. Any value outside 0–51 is treated as n/a so the popover never
+    // binds a bogus swatch or slider index.
+    var colorInRange = isFinite(colorNum) && colorNum >= 0 && colorNum <= 51 && colorNum !== 0xFD
+    var capableEffect = effect === 2 || effect === 3 || effect === 5
+    var applicable = power === 1 && capableEffect && colorInRange && next.colorApplicable !== false
+    next.colorApplicable = applicable
+    next.color = applicable ? colorNum : null
+    return next
   }
 
   function mergePaneSources(panes) {

@@ -119,8 +119,9 @@ E2_STATUS_TO_LAYOUT = {
 
 # Product codes vary by input and PBP state. 0x747b / SAM747B is the lighting
 # gist identity; DP single is 0x7476, PBP DP 0x747A, HDMI 0x73D0.
-G95NC_PRODUCTS = {0x747B, 0x7476, 0x747A, 0x73D0}
-G95NC_PNP = {"SAM747B", "SAM7476", "SAM747A", "SAM73D0"}
+# 0x73D3 / SAM73D3 was observed live on an Alienware host attached to the Neo G9.
+G95NC_PRODUCTS = {0x747B, 0x7476, 0x747A, 0x73D0, 0x73D3}
+G95NC_PNP = {"SAM747B", "SAM7476", "SAM747A", "SAM73D0", "SAM73D3"}
 G95NC_MODELS = ("ODYSSEY G95NC", "LS57CG952NNXZA", "LS57CG952", "G95NC", "S57CG95")
 
 MIN_FIRMWARE = (1009, 2)
@@ -535,26 +536,39 @@ def write_fail_message(code: int) -> str:
 
 def parse_getvcp(text: str, code: int) -> tuple[int, int] | None:
     hex_code = f"{code:02x}"
-    # terse: VCP E2 C 14593 65535   or   VCP 60 SNC x0f
-    terse = re.search(
-        rf"^VCP\s+{hex_code}\s+\S+\s+(\S+)(?:\s+(\S+))?",
+    # 4-byte CNC form must run first. Live G95NC --terse output is:
+    #   VCP F8 CNC x00 x11 x00 x01
+    # current = (sh << 8) | sl, maximum = (mh << 8) | ml.
+    # Matching the generic terse regex first would treat mh (x00) as current.
+    cnc = re.search(
+        rf"^VCP\s+{hex_code}\s+CNC\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)",
         text,
         re.IGNORECASE | re.MULTILINE,
     )
-    if terse:
-        current = parse_vcp_token(terse.group(1))
-        maximum = parse_vcp_token(terse.group(2)) if terse.group(2) else None
-        if current is not None:
-            return current, maximum if maximum is not None else 0
-    # CNC form: VCP E2 CNC x39 x01  -> 16-bit current in the last two bytes
-    cnc = re.search(
-        rf"VCP\s+{hex_code}\s+CNC\s+x([0-9a-f]+)\s+x([0-9a-f]+)\s+x([0-9a-f]+)\s+x([0-9a-f]+)",
+    cnc_line = re.search(
+        rf"^VCP\s+{hex_code}\s+CNC\b",
         text,
-        re.IGNORECASE,
+        re.IGNORECASE | re.MULTILINE,
     )
     if cnc:
-        mh, ml, sh, sl = (int(cnc.group(i), 16) for i in range(1, 5))
-        return (sh << 8) | sl, (mh << 8) | ml
+        parsed_cnc = parse_cnc_bytes(cnc.group(1), cnc.group(2), cnc.group(3), cnc.group(4))
+        if parsed_cnc is not None:
+            return parsed_cnc
+    # A CNC line that is partial or malformed must not fall through to the
+    # generic terse matcher, which would silently return mh as current.
+    if not cnc_line:
+        # terse: VCP E2 C 14593 65535   or   VCP 60 SNC x0f
+        # (?!CNC\b) keeps this matcher off every CNC line, including broken ones.
+        terse = re.search(
+            rf"^VCP\s+{hex_code}\s+(?!CNC\b)\S+\s+(\S+)(?:\s+(\S+))?",
+            text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        if terse:
+            current = parse_vcp_token(terse.group(1))
+            maximum = parse_vcp_token(terse.group(2)) if terse.group(2) else None
+            if current is not None:
+                return current, maximum if maximum is not None else 0
     human = re.search(
         r"current value\s*=\s*([0-9]+).*?(?:max(?:imum)? value\s*=\s*([0-9]+))?",
         text,
@@ -583,9 +597,43 @@ def parse_vcp_token(token: str | None) -> int | None:
     if not token:
         return None
     t = token.strip().rstrip(",")
-    if t.lower().startswith("x") and re.fullmatch(r"x[0-9a-fA-F]+", t):
+    lower = t.lower()
+    if lower.startswith("0x") and re.fullmatch(r"0x[0-9a-fA-F]+", t):
+        return int(t[2:], 16)
+    if lower.startswith("x") and re.fullmatch(r"x[0-9a-fA-F]+", t):
         return int(t[1:], 16)
     return parse_int(t)
+
+
+def parse_cnc_byte(token: str | None) -> int | None:
+    value = parse_vcp_token(token)
+    if value is None or value < 0 or value > 0xFF:
+        return None
+    return value
+
+
+def parse_cnc_bytes(mh_tok: str, ml_tok: str, sh_tok: str, sl_tok: str) -> tuple[int, int] | None:
+    mh = parse_cnc_byte(mh_tok)
+    ml = parse_cnc_byte(ml_tok)
+    sh = parse_cnc_byte(sh_tok)
+    sl = parse_cnc_byte(sl_tok)
+    if None in (mh, ml, sh, sl):
+        return None
+    return ((sh << 8) | sl), ((mh << 8) | ml)
+
+
+def lighting_byte(value: int | None) -> int | None:
+    if value is None:
+        return None
+    return value & 0xFF
+
+
+def valid_light_color(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if value == LIGHT_NA or value < 0 or value > 51:
+        return None
+    return value
 
 
 def parse_detect(text: str) -> list[dict[str, Any]]:
@@ -1075,9 +1123,15 @@ class Controller:
         pane_raw = self.read_optional(VCP_PANE_SOURCE)
         audio = self.read_optional(VCP_AUDIO)
         inp = self.read_optional(VCP_INPUT)
-        light_power = self.read_optional(VCP_LIGHT_POWER)
-        light_effect = self.read_optional(VCP_LIGHT_EFFECT)
-        light_color = self.read_optional(VCP_LIGHT_COLOR)
+        light_power = lighting_byte(self.read_optional(VCP_LIGHT_POWER))
+        light_effect = lighting_byte(self.read_optional(VCP_LIGHT_EFFECT))
+        light_color = lighting_byte(self.read_optional(VCP_LIGHT_COLOR))
+        light_color_value = valid_light_color(light_color)
+        color_applicable = (
+            light_power == 1
+            and light_effect in COLOR_CAPABLE_EFFECTS
+            and light_color_value is not None
+        )
         diagnostics = self.diagnose_payload(monitor, fw)
         cfg = load_config()
         panes = decode_pane_sources(pane_raw, layout)
@@ -1112,8 +1166,8 @@ class Controller:
                 "powerLabel": {0: "Off", 1: "Manual", 3: "CoreSync"}.get(light_power if light_power is not None else -1, "Unknown"),
                 "effect": None if light_effect in {None, LIGHT_NA} else light_effect,
                 "effectLabel": LIGHT_EFFECTS.get(light_effect) if light_effect not in {None, LIGHT_NA} else None,
-                "color": None if light_color in {None, LIGHT_NA} else light_color,
-                "colorApplicable": light_effect in COLOR_CAPABLE_EFFECTS and light_power == 1,
+                "color": light_color_value if color_applicable else None,
+                "colorApplicable": color_applicable,
                 "coresync": light_power == 3,
             },
             "diagnostics": diagnostics,
