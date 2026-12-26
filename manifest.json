@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "laymatt.g95nc",
   "name": "Odyssey G95NC",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "laymatt",
   "license": "MIT",
   "description": "Control the Samsung 57-inch Odyssey Neo G9 (G95NC / LS57CG952NNXZA): PBP/PIP layouts, per-pane inputs, PBP audio, single-source input, and rear Core Lighting+ over DDC/CI.",

@@ -96,6 +96,35 @@ def check_qml_syntax(path: Path) -> None:
             fail(f"{path.relative_to(ROOT)} references missing file {rel}")
     if "g95nc-ctl" in text and "bin/g95nc-ctl" not in text and "pluginDir" not in text:
         fail(f"{path.relative_to(ROOT)} mentions g95nc-ctl without a pluginDir path")
+    rel = str(path.relative_to(ROOT))
+    if "closeRequested" in text and rel.endswith("PopupBody.qml"):
+        fail("ui/PopupBody.qml still declares the unused closeRequested signal")
+    if "Qt.darker" in text:
+        fail(f"{rel}: low-contrast Qt.darker caption text is not allowed")
+    if "opacity: 0.4" in text or "opacity: 0.55" in text:
+        if rel.endswith("PopupBody.qml"):
+            fail(f"{rel}: faded opacity on popover controls is not allowed")
+    if rel.endswith("Panel.qml") and "Flickable" not in text:
+        fail("Panel.qml must wrap the popover body in a Flickable")
+    if rel.endswith("PopupBody.qml"):
+        for needle in ("hasCursor", "PanelSlider", "writeError", "2-way (last used)", "PIP WINDOW"):
+            if needle not in text:
+                fail(f"ui/PopupBody.qml missing {needle}")
+        if "VCP 0x" in text or "SAM / 0x747B" in text or "BUS n" in text or "`ddcutil" in text:
+            fail("ui/PopupBody.qml still exposes hardware jargon in user-facing strings")
+    if rel.endswith("Service.qml"):
+        for needle in ("writeError", "onRunningChanged", "watchdog", "pendingAction", "lastTwoWay"):
+            if needle not in text:
+                fail(f"Service.qml missing {needle}")
+    if rel.endswith("Panel.qml"):
+        for needle in ("onMoveRequested", "onActivateRequested", "Single"):
+            if needle not in text:
+                fail(f"Panel.qml missing {needle}")
+        opened = text.split("onOpenedChanged", 1)[-1]
+        if "diagnose()" in opened:
+            fail("Panel.qml still runs diagnose() on popover open; one status refresh is enough")
+        if opened.count("refresh()") != 1:
+            fail("Panel.qml must refresh status once when the popover opens")
 
 
 def check_referenced_commands() -> None:

@@ -26,7 +26,7 @@ omarchy plugin add https://github.com/laymatt/omarchy-g95nc.git --enable
 
 **Layouts & Inputs**
 
-- Single source, 2-way PBP (last / 50/50 / 21:9 / uneven), 3PBP (square, 50/25/25, 25/50/25, 25/25/50), and PIP
+- Single source, 2-way PBP (50/50 / 21:9 / uneven / last used), 3PBP (square, 50/25/25, 25/50/25, 25/25/50), and PIP
 - Per-pane input: HDMI 1 / 2 / 3 and DisplayPort
 - Single-source input switching
 - PBP audio source (left / middle / right pane)
@@ -41,7 +41,9 @@ omarchy plugin add https://github.com/laymatt/omarchy-g95nc.git --enable
 
 The popover reports missing `ddcutil`, `/dev/i2c-*` permission problems, a missing G95NC, and firmware below 1009.2. You can type a bus override if auto-detect misses the panel.
 
-US units ignore a direct jump from Single or PIP into a specific 2-way split, so the controller sends `0x01` first, then `0x03` / `0x04` / `0x05`. Layout `0x02` is rejected: it blanks the screen on `LS57CG952NNXZA`.
+US units ignore a direct jump into a specific 2-way split unless the panel is already in 2-way PBP, so the controller sends `0x01` first, then `0x03` / `0x04` / `0x05`. That includes Single, PIP, 3PBP, and unknown starting layouts. Layout `0x02` is rejected: it blanks the screen on `LS57CG952NNXZA`.
+
+`g95nc-ctl` holds an exclusive lock for the whole invocation so Hyprland keybinds and the bar plugin never interleave DDC/CI writes. After a layout or input change the DisplayPort link may drop briefly; a successful write still returns success, with `pending: true` if the panel has not reappeared yet.
 
 ## CLI
 
@@ -61,7 +63,7 @@ g95nc-ctl lighting color 24
 g95nc-ctl diagnose
 ```
 
-Bus and binary overrides: `--bus <N>`, `--ddcutil <path>`, `G95NC_BUS`, `G95NC_DDCUTIL`. Optional config: `~/.config/omarchy/g95nc.json` with `{ "bus": 7 }`.
+Bus and binary overrides: `--bus <N>`, `--ddcutil <path>`, `G95NC_BUS`, `G95NC_DDCUTIL`. `--bus` is checked against `ddcutil detect`; if that bus is not a Samsung G95NC the command stops unless you also pass `--force`. Optional config: `~/.config/omarchy/g95nc.json` with `{ "bus": 7 }`. The popover writes the same file when you save a bus override. Lock path defaults to `$XDG_RUNTIME_DIR/g95nc.lock` and can be overridden with `G95NC_LOCK_FILE`.
 
 ## Hyprland keybinds
 
@@ -86,11 +88,11 @@ omarchy-shell laymatt.g95nc layout 5050
 
 ## Troubleshooting
 
-- **Monitor not detected.** Run `ddcutil detect`. Match `SAM` / `0x747b` / `SAM747B`, or model `Odyssey G95NC`. Then `g95nc-ctl --bus <N> detect` or set the widget's I2C bus override. Product codes also appear as `0x7476` (DP), `0x747A` (PBP), and `0x73D0` (HDMI); model-name fallback covers those.
+- **Monitor not detected.** Run `ddcutil detect` and look for the Odyssey G95NC. Then `g95nc-ctl --bus <N> detect` or set the widget's I2C bus override. If that bus is a different monitor, pass `--force` only when you are sure it is the G95NC. Product codes also appear as `0x7476` (DP), `0x747A` (PBP), and `0x73D0` (HDMI); model-name fallback covers those.
 - **Firmware below 1009.2.** `getvcp E2` returns unsupported. Flash `1009.2`. PBP/PIP writes will not work until then.
 - **Permission denied on `/dev/i2c-*`.** Load `i2c-dev` and add your user to the `i2c` group.
 - **US `0x02` quirk.** Never send `setvcp E2 0x02`. This plugin refuses that value.
-- **2-way split ignored from Single or PIP.** Expected on US firmware; the controller arms with `0x01` first.
+- **2-way split ignored from Single, PIP, or 3PBP.** Expected on US firmware; the controller arms with `0x01` first.
 - **CoreSync.** Lighting registers are read-only while CoreSync is active (`0xF8 = 0x03`). Turn CoreSync off in the OSD.
 
 ## Remove

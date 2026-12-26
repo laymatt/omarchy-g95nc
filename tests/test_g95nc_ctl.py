@@ -3,18 +3,33 @@
 
 from __future__ import annotations
 
+import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CTL = ROOT / "bin" / "g95nc-ctl"
 MOCK = ROOT / "tests" / "mock_ddcutil"
+
+
+def load_ctl():
+    loader = importlib.machinery.SourceFileLoader("g95nc_ctl", str(CTL))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+CTL_MOD = load_ctl()
 
 
 class CtlTest(unittest.TestCase):
@@ -33,7 +48,11 @@ class CtlTest(unittest.TestCase):
             "MOCK_DDCUTIL_LOG": str(self.log),
             "HOME": str(self.dir),
             "XDG_CONFIG_HOME": str(self.dir / "config"),
+            "XDG_RUNTIME_DIR": str(self.dir / "runtime"),
+            "G95NC_LOCK_FILE": str(self.dir / "g95nc.lock"),
+            "G95NC_REENUM_TIMEOUT": "0.4",
         })
+        (self.dir / "runtime").mkdir(parents=True, exist_ok=True)
         self.env.pop("G95NC_BUS", None)
         self.env.pop("G95NC_FIRMWARE", None)
         MOCK.chmod(MOCK.stat().st_mode | stat.S_IEXEC)
@@ -93,7 +112,7 @@ class CtlTest(unittest.TestCase):
         self.assertTrue(data["monitor"]["is_g95nc"])
 
     def test_bus_override_cli_and_env(self) -> None:
-        proc = self.run_ctl("--bus", "11", "layout", "single", "--json", extra_env={"MOCK_DDCUTIL_DETECT": "none"})
+        proc = self.run_ctl("--bus", "11", "layout", "single", "--json", extra_env={"MOCK_DDCUTIL_DETECT": "bus11"})
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         writes = self.setvcp_writes()
         self.assertIn((0xE2, 0x00), writes)
@@ -102,7 +121,7 @@ class CtlTest(unittest.TestCase):
         self.assertTrue(all(b == "11" for b in buses))
 
         self.log.write_text("", encoding="utf-8")
-        proc = self.run_ctl("audio", "1", "--json", extra_env={"G95NC_BUS": "9", "MOCK_DDCUTIL_DETECT": "none"})
+        proc = self.run_ctl("audio", "1", "--json", extra_env={"G95NC_BUS": "9", "MOCK_DDCUTIL_DETECT": "bus9"})
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         buses = [c[c.index("--bus") + 1] for c in self.commands() if "--bus" in c]
         self.assertTrue(all(b == "9" for b in buses))
@@ -112,7 +131,7 @@ class CtlTest(unittest.TestCase):
         cfg.write_text(json.dumps({"bus": 5}), encoding="utf-8")
         proc = self.run_ctl(
             "input", "dp", "--json",
-            extra_env={"G95NC_CONFIG": str(cfg), "MOCK_DDCUTIL_DETECT": "none"},
+            extra_env={"G95NC_CONFIG": str(cfg), "MOCK_DDCUTIL_DETECT": "bus5"},
         )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         buses = [c[c.index("--bus") + 1] for c in self.commands() if "--bus" in c]
@@ -279,6 +298,184 @@ class CtlTest(unittest.TestCase):
     def test_ddcutil_flag_override(self) -> None:
         proc = self.run_ctl("--ddcutil", str(MOCK), "detect", "--json", check=True)
         self.assertTrue(self.json_out(proc)["ok"])
+
+    def test_parse_detect_skips_invalid_busy_phantom_removed(self) -> None:
+        proc = self.run_ctl("detect", "--json", extra_env={"MOCK_DDCUTIL_DETECT": "skip"}, check=True)
+        data = self.json_out(proc)
+        buses = [d.get("bus") for d in data["displays"]]
+        self.assertNotIn(4, buses)
+        self.assertNotIn(5, buses)
+        self.assertNotIn(6, buses)
+        self.assertNotIn(8, buses)
+        self.assertEqual(data["monitor"]["bus"], 7)
+        self.assertTrue(data["monitor"]["responsive"])
+        parsed = CTL_MOD.parse_detect(
+            "Invalid display\n   I2C bus: /dev/i2c-4\n   Mfg id: SAM\n   Model: Odyssey G95NC\n"
+            "Busy\n   I2C bus: /dev/i2c-5\n"
+            "Phantom display\n   I2C bus: /dev/i2c-6\n   Mfg id: SAM\n"
+            "Removed display\n   I2C bus: /dev/i2c-8\n"
+            "Display 1\n   I2C bus: /dev/i2c-7\n   Mfg id: SAM\n   Model: Odyssey G95NC\n"
+            "   Product code: 29819 (0x747b)\n   VCP version: 2.2\n"
+        )
+        self.assertEqual([d["bus"] for d in parsed], [7])
+        self.assertTrue(parsed[0]["is_g95nc"])
+        self.assertTrue(parsed[0]["responsive"])
+
+    def test_needs_arm_from_3pbp_single_pip_unknown(self) -> None:
+        starts = (
+            (0x3907, 0x06),
+            (0x3900, 0x00),
+            (0x390F, 0x10),
+            (0x1234, 0x00),
+        )
+        for start_e2, start_cmd in starts:
+            self.log.write_text("", encoding="utf-8")
+            self.state.write_text(json.dumps({
+                "e2": start_e2, "e3": 0x1000, "e8": 0, "60": 0x0F,
+                "f8": 1, "f9": 3, "fa": 8, "layout_cmd": start_cmd,
+            }), encoding="utf-8")
+            proc = self.run_ctl("layout", "5050", "--json")
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            writes = [v for (code, v) in self.setvcp_writes() if code == 0xE2]
+            self.assertEqual(writes[0], 0x01, f"from {start_e2:#x}: {writes}")
+            self.assertEqual(writes[1], 0x03)
+            self.assertNotIn(0x02, writes)
+
+    def test_no_double_arm_when_already_2way(self) -> None:
+        self.state.write_text(json.dumps({
+            "e2": 0x3901, "e3": 0x1000, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 3, "fa": 8, "layout_cmd": 0x03,
+        }), encoding="utf-8")
+        proc = self.run_ctl("layout", "219", "--json", check=True)
+        writes = [v for (code, v) in self.setvcp_writes() if code == 0xE2]
+        self.assertEqual(writes, [0x04])
+
+    def test_bus_override_rejects_non_samsung_unless_force(self) -> None:
+        proc = self.run_ctl("--bus", "3", "detect", "--json", extra_env={"MOCK_DDCUTIL_DETECT": "none"})
+        self.assertNotEqual(proc.returncode, 0)
+        data = self.json_out(proc)
+        self.assertIn(data["code"], {"bus_mismatch", "not_found"})
+
+        proc = self.run_ctl("--bus", "3", "--force", "detect", "--json", extra_env={"MOCK_DDCUTIL_DETECT": "none"})
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        forced = self.json_out(proc)
+        self.assertTrue(forced["ok"])
+        self.assertTrue(forced["monitor"].get("forced") or forced.get("warning"))
+
+        proc = self.run_ctl("--bus", "11", "detect", "--json", extra_env={"MOCK_DDCUTIL_DETECT": "none"})
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_decode_pane_sources_displayport_and_middle(self) -> None:
+        two = CTL_MOD.decode_pane_sources(0x1000, {"family": "2pbp"})
+        self.assertEqual(two["left"], 0x10)
+        self.assertEqual(two["right"], 0x00)
+        self.assertEqual(two["labels"]["left"], "DisplayPort")
+        swapped = CTL_MOD.decode_pane_sources(0x0010, {"family": "2pbp"})
+        self.assertEqual(swapped["left"], 0x00)
+        self.assertEqual(swapped["right"], 0x10)
+        hdmi = CTL_MOD.decode_pane_sources(0x0002, {"family": "pip"})
+        self.assertEqual(hdmi["left"], 0x00)
+        self.assertEqual(hdmi["right"], 0x02)
+        middle = CTL_MOD.decode_pane_sources(0x0110, {"family": "3pbp"})
+        self.assertEqual(middle["middle"], 0x10)
+        self.assertEqual(middle["labels"]["middle"], "DisplayPort")
+        left = CTL_MOD.decode_pane_sources(0x0001, {"family": "3pbp"})
+        self.assertEqual(left["left"], 0x01)
+        # Nibble-splitting 0x10 would have turned DP into HDMI; ensure that never happens.
+        self.assertNotEqual(two["left"], 0x00)
+
+        self.state.write_text(json.dumps({
+            "e2": 0x3901, "e3": 0x1000, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 3, "fa": 8, "layout_cmd": 0x03,
+            "left": 0x10, "middle": 0x01, "right": 0x00,
+        }), encoding="utf-8")
+        proc = self.run_ctl("status", "--json", check=True)
+        panes = self.json_out(proc)["paneSources"]
+        self.assertEqual(panes["left"], 0x10)
+        self.assertEqual(panes["right"], 0x00)
+
+        self.log.write_text("", encoding="utf-8")
+        self.state.write_text(json.dumps({
+            "e2": 0x3909, "e3": 0x0110, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 3, "fa": 8, "layout_cmd": 0x07,
+            "left": 0x00, "middle": 0x10, "right": 0x01,
+        }), encoding="utf-8")
+        proc = self.run_ctl("pane-input", "middle", "dp", "--json", check=True)
+        data = self.json_out(proc)
+        self.assertEqual(int(data["encoded"], 16), 0x0110)
+
+    def test_retry_on_transient_busy(self) -> None:
+        proc = self.run_ctl("detect", "--json", extra_env={"MOCK_DDCUTIL_FAIL_TIMES": "2"}, check=True)
+        self.assertTrue(self.json_out(proc)["ok"])
+        detects = [c for c in self.commands() if "detect" in c]
+        self.assertGreaterEqual(len(detects), 3)
+
+        proc = self.run_ctl("detect", "--json", extra_env={"MOCK_DDCUTIL_FAIL": "busy"})
+        self.assertNotEqual(proc.returncode, 0)
+        data = self.json_out(proc)
+        self.assertIn(data["code"], {"busy", "not_found"})
+
+    def test_flock_serializes_invocations(self) -> None:
+        lock_file = Path(self.env["G95NC_LOCK_FILE"])
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        holder = open(lock_file, "a+", encoding="utf-8")
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        env = self.env.copy()
+        env["MOCK_DDCUTIL_HOLD_MS"] = "0"
+        proc = subprocess.Popen(
+            [sys.executable, str(CTL), "detect", "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        time.sleep(0.25)
+        self.assertIsNone(proc.poll(), "g95nc-ctl should wait for the cross-process lock")
+        fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+        holder.close()
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, err + out)
+        self.assertTrue(json.loads(out)["ok"])
+
+    def test_post_write_not_found_recovers_or_pending(self) -> None:
+        proc = self.run_ctl(
+            "layout", "pip", "--json",
+            extra_env={"MOCK_DDCUTIL_FAIL_AFTER_WRITE": "2", "G95NC_REENUM_TIMEOUT": "1.5"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        data = self.json_out(proc)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data.get("pending") or (data.get("layout") or {}).get("family") == "pip")
+
+        self.log.write_text("", encoding="utf-8")
+        if self.state.is_file():
+            self.state.unlink()
+        proc = self.run_ctl(
+            "input", "hdmi1", "--json",
+            extra_env={"MOCK_DDCUTIL_FAIL_AFTER_WRITE": "99", "G95NC_REENUM_TIMEOUT": "0.2"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        data = self.json_out(proc)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data.get("pending"))
+
+        self.log.write_text("", encoding="utf-8")
+        if self.state.is_file():
+            self.state.unlink()
+        proc = self.run_ctl(
+            "pane-input", "left", "dp", "--json",
+            extra_env={"MOCK_DDCUTIL_FAIL_AFTER_WRITE": "99", "G95NC_REENUM_TIMEOUT": "0.2"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertTrue(self.json_out(proc).get("pending"))
+
+    def test_config_persists_bus(self) -> None:
+        cfg = self.dir / "saved.json"
+        proc = self.run_ctl("config", "--set-bus", "7", "--json", extra_env={"G95NC_CONFIG": str(cfg)}, check=True)
+        data = self.json_out(proc)
+        self.assertEqual(data["config"]["bus"], 7)
+        saved = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved["bus"], 7)
 
 
 if __name__ == "__main__":
