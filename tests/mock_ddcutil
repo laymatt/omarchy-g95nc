@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Mock ddcutil for g95nc-ctl tests. Records argv and keeps VCP state on disk."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+STATE = Path(os.environ.get("MOCK_DDCUTIL_STATE", "/tmp/g95nc-mock-state.json"))
+LOG = Path(os.environ.get("MOCK_DDCUTIL_LOG", "/tmp/g95nc-mock-log.jsonl"))
+DETECT = os.environ.get("MOCK_DDCUTIL_DETECT", "")
+FAIL = os.environ.get("MOCK_DDCUTIL_FAIL", "")
+
+
+def load_state() -> dict:
+    if STATE.is_file():
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    return {
+        "e2": 0x3900,
+        "e3": 0x1000,
+        "e8": 0x00,
+        "60": 0x0F,
+        "f8": 0x01,
+        "f9": 0x03,
+        "fa": 0x08,
+        "layout_cmd": 0x00,
+    }
+
+
+def save_state(state: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state), encoding="utf-8")
+
+
+def log(argv: list[str]) -> None:
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(argv) + "\n")
+
+
+def parse_int(token: str) -> int:
+    return int(token, 0)
+
+
+def bus_from(argv: list[str]) -> int | None:
+    if "--bus" in argv:
+        i = argv.index("--bus")
+        if i + 1 < len(argv):
+            return int(argv[i + 1])
+    return None
+
+
+DETECT_G95NC = """Display 1
+   I2C bus:  /dev/i2c-3
+   DRM connector:           card1-HDMI-A-1
+   EDID synopsis:
+      Mfg id:               DEL
+      Model:                U2720Q
+      Product code:         16724  (0x4154)
+      Serial number:        ABC123
+   VCP version:         2.1
+
+Display 2
+   I2C bus:  /dev/i2c-7
+   DRM connector:           card1-DP-2
+   EDID synopsis:
+      Mfg id:               SAM
+      Model:                Odyssey G95NC
+      Product code:         29819  (0x747b)
+      Serial number:        H4ZN123
+   VCP version:         2.2
+"""
+
+DETECT_NONE = """Display 1
+   I2C bus:  /dev/i2c-3
+   DRM connector:           card1-HDMI-A-1
+   EDID synopsis:
+      Mfg id:               DEL
+      Model:                U2720Q
+      Product code:         16724  (0x4154)
+      Serial number:        ABC123
+   VCP version:         2.1
+"""
+
+DETECT_MODEL_FALLBACK = """Display 1
+   I2C bus:  /dev/i2c-11
+   DRM connector:           card1-DP-1
+   Monitor:             SAM:Odyssey G95NC:LS57CG952NNXZA
+"""
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    log(argv)
+
+    if FAIL == "missing":
+        print("ddcutil: command not found", file=sys.stderr)
+        return 127
+    if FAIL == "permission":
+        print("Unable to open /dev/i2c-7: Permission denied", file=sys.stderr)
+        return 1
+    if FAIL == "unsupported":
+        if "getvcp" in argv or "setvcp" in argv:
+            print("VCP code 0xe2 (Manufacturer Specific): Unsupported feature code", file=sys.stderr)
+            return 1
+
+    if "detect" in argv:
+        if DETECT == "none":
+            sys.stdout.write(DETECT_NONE)
+        elif DETECT == "fallback":
+            sys.stdout.write(DETECT_MODEL_FALLBACK)
+        elif DETECT:
+            sys.stdout.write(Path(DETECT).read_text(encoding="utf-8") if Path(DETECT).is_file() else DETECT)
+        else:
+            sys.stdout.write(DETECT_G95NC)
+        return 0
+
+    state = load_state()
+    if "getvcp" in argv:
+        code = parse_int(argv[argv.index("getvcp") + 1])
+        key = f"{code:02x}"
+        mapping = {0xE2: "e2", 0xE3: "e3", 0xE8: "e8", 0x60: "60", 0xF8: "f8", 0xF9: "f9", 0xFA: "fa"}
+        field = mapping.get(code)
+        if field is None:
+            print(f"Unsupported feature code 0x{code:02x}", file=sys.stderr)
+            return 1
+        current = int(state[field])
+        maximum = 0xFFFF if code in {0xE2, 0xE3} else 0x33
+        if "--terse" in argv:
+            print(f"VCP {key.upper()} C {current} {maximum}")
+        else:
+            print(f"VCP code 0x{key} : current value = {current}, max value = {maximum}")
+        return 0
+
+    if "setvcp" in argv:
+        i = argv.index("setvcp")
+        code = parse_int(argv[i + 1])
+        value = parse_int(argv[i + 2])
+        if code == 0xE2:
+            cmd = value & 0xFF
+            if cmd == 0x02:
+                # Real US units blank; mock still records the write so tests can
+                # assert the controller never sends it.
+                state["layout_cmd"] = cmd
+                state["e2"] = 0x3900
+            else:
+                state["layout_cmd"] = cmd
+                status = {
+                    0x00: 0x3900,
+                    0x01: 0x3901,
+                    0x03: 0x3901,
+                    0x04: 0x3901,
+                    0x05: 0x3901,
+                    0x06: 0x3907,
+                    0x07: 0x3909,
+                    0x08: 0x390B,
+                    0x09: 0x390D,
+                    0x10: 0x390F,
+                }.get(cmd, 0x3900)
+                state["e2"] = status
+        elif code == 0xE3:
+            state["e3"] = value
+        elif code == 0xE8:
+            state["e8"] = value & 0xFF
+        elif code == 0x60:
+            state["60"] = value & 0xFF
+        elif code == 0xF8:
+            state["f8"] = value & 0xFF
+        elif code == 0xF9:
+            state["f9"] = value & 0xFF
+        elif code == 0xFA:
+            state["fa"] = value & 0xFF
+        save_state(state)
+        return 0
+
+    print("mock ddcutil: unhandled " + " ".join(argv), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
