@@ -23,6 +23,7 @@ Panel {
     if (!s) return
     service = s
     if (typeof service.applySettings === "function") service.applySettings(settings)
+    if (typeof service.setPopoverOpen === "function") service.setPopoverOpen(root.opened)
   }
 
   onBarChanged: bindService()
@@ -141,6 +142,8 @@ Panel {
   }
 
   onOpenedChanged: {
+    if (service && typeof service.setPopoverOpen === "function")
+      service.setPopoverOpen(opened)
     if (opened && service) {
       body.cursorActive = false
       service.refresh()

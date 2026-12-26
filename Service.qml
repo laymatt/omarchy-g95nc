@@ -22,10 +22,11 @@ Item {
   property int pollSeconds: 12
   property bool settingsSeen: false
   property int settingsBus: 0
+  property bool popoverOpen: false
 
   // busy stays true while any helper job is in flight. mutating is only
   // writes (layout/input/lighting/config); polling is background status reads.
-  // The popover gates clicks on mutating so a 12s poll never drops a click.
+  // The popover stays clickable while mutating; optimistic state covers the wait.
   property bool busy: false
   property bool mutating: false
   property bool polling: false
@@ -36,16 +37,21 @@ Item {
   property string pendingAction: ""
   property string lastTwoWay: ""
   property var status: null
+  property var lastGoodStatus: null
   property var lastPaneSources: ({})
   property var diagnostics: null
   property string layoutFamily: "unknown"
   property string layoutLabel: "G95NC"
   property string barGlyph: "󰍹"
+  property var pendingDomains: ({})
+  property var domainSnapshot: ({})
 
   property var queue: []
   property var current: null
   property bool jobStarted: false
   property bool finishing: false
+
+  readonly property int closedPollSeconds: 50
 
   function applySettings(s) {
     function get(k, d) { return s && s[k] !== undefined && s[k] !== null ? s[k] : d }
@@ -63,7 +69,16 @@ Item {
     root.settingsBus = nextBus
     root.settingsSeen = true
     pollSeconds = Math.max(4, Math.min(60, Number(get("pollSeconds", 12)) || 12))
-    poll.interval = pollSeconds * 1000
+    root.syncPollInterval()
+  }
+
+  function setPopoverOpen(open) {
+    root.popoverOpen = !!open
+    root.syncPollInterval()
+  }
+
+  function syncPollInterval() {
+    poll.interval = (root.popoverOpen ? root.pollSeconds : root.closedPollSeconds) * 1000
   }
 
   function persistBus(n) {
@@ -79,7 +94,7 @@ Item {
         }
       }
       root.refresh()
-    })
+    }, "polling")
     root.syncBusyFlags()
   }
 
@@ -107,8 +122,49 @@ Item {
     return "polling"
   }
 
+  function domainFor(args) {
+    if (!args || !args.length) return ""
+    if (args[0] === "layout") return "layout"
+    if (args[0] === "input") return "input"
+    if (args[0] === "audio") return "audio"
+    if (args[0] === "pane-input") return "pane-input:" + String(args[1] || "")
+    if (args[0] === "lighting") {
+      if (args[1] === "color") return "color"
+      if (args[1] === "effect" || args[1] === "mode") return "effect"
+      return "power"
+    }
+    return String(args[0])
+  }
+
+  function isBlank(value) {
+    return value === null || value === undefined || value === ""
+  }
+
+  function clone(value) {
+    if (value === null || value === undefined) return value
+    try { return JSON.parse(JSON.stringify(value)) } catch (e) { return value }
+  }
+
+  function markPending(domain, on) {
+    var next = clone(root.pendingDomains) || ({})
+    if (on) next[domain] = true
+    else delete next[domain]
+    root.pendingDomains = next
+  }
+
+  function domainPending(domain) {
+    return !!(root.pendingDomains && root.pendingDomains[domain])
+  }
+
+  function anyPending() {
+    var keys = Object.keys(root.pendingDomains || ({}))
+    for (var i = 0; i < keys.length; i++)
+      if (root.pendingDomains[keys[i]]) return true
+    return false
+  }
+
   function syncBusyFlags() {
-    var mut = !!root.mutateRetrying
+    var mut = !!root.mutateRetrying || root.anyPending()
     var pol = false
     function consider(job) {
       if (!job) return
@@ -123,8 +179,66 @@ Item {
     root.busy = root.mutating || root.polling
   }
 
-  function enqueue(extra, onDone) {
-    queue = queue.concat([{ args: extra, done: onDone || null }])
+  function enqueue(extra, onDone, kind) {
+    var job = { args: extra, done: onDone || null, kind: kind || root.jobKind(extra), domain: root.domainFor(extra) }
+    if (job.kind === "mutating") {
+      // User clicks jump ahead of queued background polls.
+      var next = []
+      var inserted = false
+      for (var i = 0; i < queue.length; i++) {
+        if (!inserted && queue[i].kind !== "mutating") {
+          next.push(job)
+          inserted = true
+        }
+        next.push(queue[i])
+      }
+      if (!inserted) next.push(job)
+      queue = next
+    } else {
+      queue = queue.concat([job])
+    }
+    syncBusyFlags()
+    pump()
+  }
+
+  function queueHasDomain(domain) {
+    if (root.current && root.current.kind === "mutating" && root.current.domain === domain)
+      return true
+    for (var i = 0; i < root.queue.length; i++) {
+      if (root.queue[i].kind === "mutating" && root.queue[i].domain === domain)
+        return true
+    }
+    return false
+  }
+
+  function coalesceMutation(args, onSuccess) {
+    var domain = root.domainFor(args)
+    var job = { args: args, done: null, kind: "mutating", domain: domain, onSuccess: onSuccess || null }
+    job.done = function(code, out, err) { root.finishMutation(job, code, out, err, 0) }
+    var next = []
+    var replaced = false
+    for (var i = 0; i < queue.length; i++) {
+      if (!replaced && queue[i].kind === "mutating" && queue[i].domain === domain) {
+        next.push(job)
+        replaced = true
+      } else {
+        next.push(queue[i])
+      }
+    }
+    if (!replaced) {
+      var prioritized = []
+      var inserted = false
+      for (var j = 0; j < next.length; j++) {
+        if (!inserted && next[j].kind !== "mutating") {
+          prioritized.push(job)
+          inserted = true
+        }
+        prioritized.push(next[j])
+      }
+      if (!inserted) prioritized.push(job)
+      next = prioritized
+    }
+    queue = next
     syncBusyFlags()
     pump()
   }
@@ -167,9 +281,15 @@ Item {
   }
 
   function refresh() {
+    for (var i = 0; i < root.queue.length; i++) {
+      if (root.queue[i].args && root.queue[i].args[0] === "status")
+        return
+    }
+    if (root.current && root.current.args && root.current.args[0] === "status")
+      return
     enqueue(["status", "--json"], function(code, out) {
       applyStatus(code, out)
-    })
+    }, "polling")
   }
 
   function diagnose() {
@@ -181,11 +301,138 @@ Item {
       }
       if (code !== 0 && root.diagnostics && root.diagnostics.issues && root.diagnostics.issues.length)
         root.lastError = root.diagnostics.issues[0].message
-    })
+    }, "polling")
   }
 
   function hasGoodStatus() {
     return !!(root.status && root.status.layout && root.status.layout.family && root.status.layout.family !== "unknown")
+  }
+
+  function mergeMapping(previous, incoming, unknownLayout) {
+    if (!incoming || typeof incoming !== "object")
+      return previous || incoming
+    if (!previous || typeof previous !== "object")
+      return incoming
+    if (unknownLayout && String(incoming.family || "") === "unknown" && String(previous.family || "") !== "unknown" && root.isBlank(incoming.raw))
+      return previous
+    var merged = clone(previous) || ({})
+    for (var key in incoming) {
+      if (root.isBlank(incoming[key]) && !root.isBlank(previous[key]))
+        continue
+      merged[key] = incoming[key]
+    }
+    return merged
+  }
+
+  function mergeLighting(previous, incoming) {
+    if (!incoming || typeof incoming !== "object")
+      return previous || incoming
+    if (!previous || typeof previous !== "object")
+      return incoming
+    var merged = clone(previous) || ({})
+    for (var key in incoming) {
+      if (key === "color") {
+        if (incoming[key] === null && incoming.colorApplicable === false) {
+          var effect = incoming.effect
+          if (effect === null || effect === undefined) effect = previous.effect
+          var capable = effect === 2 || effect === 3 || effect === 5
+          if (capable && previous.color !== null && previous.color !== undefined)
+            continue
+          merged[key] = null
+          continue
+        }
+        if (root.isBlank(incoming[key]) && !root.isBlank(previous[key]))
+          continue
+      } else if (key === "effect") {
+        if (root.isBlank(incoming[key]) && !root.isBlank(previous[key]))
+          continue
+      } else if (root.isBlank(incoming[key]) && key !== "colorApplicable" && key !== "coresync" && !root.isBlank(previous[key])) {
+        continue
+      }
+      merged[key] = incoming[key]
+    }
+    return merged
+  }
+
+  function mergePanes(previous, incoming) {
+    if (!incoming || typeof incoming !== "object")
+      return previous || incoming
+    if (!previous || typeof previous !== "object")
+      return incoming
+    var merged = clone(previous) || ({})
+    var names = ["left", "middle", "right", "raw"]
+    for (var key in incoming) {
+      if (names.indexOf(key) >= 0 && root.isBlank(incoming[key]) && !root.isBlank(previous[key]))
+        continue
+      if (key === "labels" && incoming.labels) {
+        var labels = clone(previous.labels) || ({})
+        for (var pane in incoming.labels) {
+          if (!root.isBlank(incoming.labels[pane]))
+            labels[pane] = incoming.labels[pane]
+        }
+        merged.labels = labels
+        continue
+      }
+      merged[key] = incoming[key]
+    }
+    return merged
+  }
+
+  function mergeStatus(previous, incoming) {
+    if (!incoming || typeof incoming !== "object")
+      return previous
+    if (!previous || typeof previous !== "object")
+      return incoming
+    var merged = clone(previous) || ({})
+    for (var key in incoming) {
+      if (key === "layout" || key === "lighting" || key === "paneSources" || key === "audio" || key === "input")
+        continue
+      if (root.isBlank(incoming[key]) && !root.isBlank(previous[key]))
+        continue
+      merged[key] = incoming[key]
+    }
+    if (!root.domainPending("layout") && incoming.layout)
+      merged.layout = root.mergeMapping(previous.layout, incoming.layout, true)
+    if (!root.domainPending("audio") && incoming.audio)
+      merged.audio = root.mergeMapping(previous.audio, incoming.audio, false)
+    if (!root.domainPending("input") && incoming.input)
+      merged.input = root.mergeMapping(previous.input, incoming.input, false)
+    var lightingPending = root.domainPending("power") || root.domainPending("effect") || root.domainPending("color")
+    if (!lightingPending && incoming.lighting)
+      merged.lighting = root.mergeLighting(previous.lighting, incoming.lighting)
+    var panePending = false
+    var pendingKeys = Object.keys(root.pendingDomains || ({}))
+    for (var i = 0; i < pendingKeys.length; i++) {
+      if (String(pendingKeys[i]).indexOf("pane-input:") === 0 && root.pendingDomains[pendingKeys[i]])
+        panePending = true
+    }
+    if (!panePending && incoming.paneSources)
+      merged.paneSources = root.mergePanes(previous.paneSources, incoming.paneSources)
+    return merged
+  }
+
+  function commitStatus(parsed) {
+    var layout = parsed.layout || {}
+    if (layout.family && layout.family !== "unknown") {
+      root.layoutFamily = String(layout.family)
+      root.layoutLabel = String(layout.label || "G95NC")
+      root.barGlyph = glyphFor(root.layoutFamily)
+    }
+    if (parsed.diagnostics) root.diagnostics = parsed.diagnostics
+    parsed.paneSources = root.mergePaneSources(parsed.paneSources)
+    if (parsed.paneSources) {
+      parsed.paneSourcesLive = parsed.paneSources.live === true
+      parsed.paneSourcesEstimated = parsed.paneSources.estimated === true
+    }
+    if (parsed.lighting)
+      parsed.lighting = root.normalizeLighting(parsed.lighting)
+    root.status = parsed
+    if (!root.anyPending())
+      root.lastGoodStatus = clone(parsed)
+    if (parsed.lastTwoWay) root.lastTwoWay = String(parsed.lastTwoWay)
+    if (layout.command === 0x03) root.lastTwoWay = "5050"
+    else if (layout.command === 0x04) root.lastTwoWay = "219"
+    else if (layout.command === 0x05) root.lastTwoWay = "uneven"
   }
 
   function applyStatus(code, out) {
@@ -215,31 +462,40 @@ Item {
       }
       root.lastError = ""
       root.ready = true
-      var layout = parsed.layout || {}
-      root.layoutFamily = String(layout.family || "unknown")
-      root.layoutLabel = String(layout.label || "G95NC")
-      root.barGlyph = glyphFor(root.layoutFamily)
-      if (parsed.diagnostics) root.diagnostics = parsed.diagnostics
-      parsed.paneSources = root.mergePaneSources(parsed.paneSources)
-      if (parsed.paneSources) {
-        parsed.paneSourcesLive = parsed.paneSources.live === true
-        parsed.paneSourcesEstimated = parsed.paneSources.estimated === true
-      }
-      if (parsed.lighting)
-        parsed.lighting = root.normalizeLighting(parsed.lighting)
-      root.status = parsed
-      if (parsed.lastTwoWay) root.lastTwoWay = String(parsed.lastTwoWay)
-      if (layout.command === 0x03) root.lastTwoWay = "5050"
-      else if (layout.command === 0x04) root.lastTwoWay = "219"
-      else if (layout.command === 0x05) root.lastTwoWay = "uneven"
-      root.pendingAction = ""
+      var merged = root.mergeStatus(root.status, parsed)
+      root.commitStatus(merged)
+      if (!root.anyPending())
+        root.pendingAction = ""
     } catch (e) {
       if (!root.hasGoodStatus()) {
         root.lastError = out ? String(out).trim() : "Could not read G95NC status"
         root.ready = false
       }
-      root.pendingAction = ""
+      if (!root.anyPending())
+        root.pendingAction = ""
     }
+  }
+
+  function applyMutationResult(parsed) {
+    if (!parsed || parsed.ok === false) return
+    var incoming = clone(root.status) || ({})
+    if (parsed.layout) incoming.layout = parsed.layout
+    if (parsed.lighting) incoming.lighting = parsed.lighting
+    if (parsed.paneSources) incoming.paneSources = parsed.paneSources
+    if (parsed.audio && typeof parsed.audio === "object") incoming.audio = parsed.audio
+    if (parsed.input && typeof parsed.input === "object") incoming.input = parsed.input
+    if (parsed.lastTwoWay) incoming.lastTwoWay = parsed.lastTwoWay
+    if (parsed.paneSourcesLive !== undefined) incoming.paneSourcesLive = parsed.paneSourcesLive
+    if (parsed.paneSourcesEstimated !== undefined) incoming.paneSourcesEstimated = parsed.paneSourcesEstimated
+    var merged = root.mergeStatus(root.status, incoming)
+    // Targeted write results should win for the fields they actually returned.
+    if (parsed.layout) merged.layout = root.mergeMapping(merged.layout, parsed.layout, true)
+    if (parsed.lighting) merged.lighting = root.mergeLighting(merged.lighting, parsed.lighting)
+    if (parsed.paneSources) merged.paneSources = root.mergePanes(merged.paneSources, parsed.paneSources)
+    if (parsed.audio && typeof parsed.audio === "object") merged.audio = root.mergeMapping(merged.audio, parsed.audio, false)
+    if (parsed.input && typeof parsed.input === "object") merged.input = root.mergeMapping(merged.input, parsed.input, false)
+    root.ready = true
+    root.commitStatus(merged)
   }
 
   function normalizeLighting(lighting) {
@@ -324,18 +580,116 @@ Item {
     if (args[0] === "pane-input") return "Switching " + args[1] + " input…"
     if (args[0] === "input") return "Switching input…"
     if (args[0] === "audio") return "Switching audio…"
-    if (args[0] === "lighting") return "Updating lighting…"
+    if (args[0] === "lighting") return "Applying…"
     return "Working…"
+  }
+
+  function layoutFromName(name) {
+    var map = {
+      single: { command: 0x00, family: "single", panes: [], label: "Single", id: "single" },
+      pbp: { command: 0x01, family: "2pbp", panes: ["left", "right"], label: "2-way PBP", id: "2pbp" },
+      "5050": { command: 0x03, family: "2pbp", panes: ["left", "right"], label: "2-way 50/50", id: "2pbp" },
+      "219": { command: 0x04, family: "2pbp", panes: ["left", "right"], label: "2-way 21:9 / 11:9", id: "2pbp" },
+      uneven: { command: 0x05, family: "2pbp", panes: ["left", "right"], label: "2-way uneven", id: "2pbp" },
+      "3pbp-square": { command: 0x06, family: "3pbp", panes: ["left", "middle", "right"], label: "3PBP square center", id: "3pbp" },
+      "3pbp-502525": { command: 0x07, family: "3pbp", panes: ["left", "middle", "right"], label: "3PBP 50/25/25", id: "3pbp" },
+      "3pbp-255025": { command: 0x08, family: "3pbp", panes: ["left", "middle", "right"], label: "3PBP 25/50/25", id: "3pbp" },
+      "3pbp-252550": { command: 0x09, family: "3pbp", panes: ["left", "middle", "right"], label: "3PBP 25/25/50", id: "3pbp" },
+      pip: { command: 0x10, family: "pip", panes: ["left", "right"], label: "PIP", id: "pip" }
+    }
+    return map[String(name)] || null
+  }
+
+  function applyOptimistic(args) {
+    var next = clone(root.status) || ({ layout: {}, lighting: {}, paneSources: {}, audio: {}, input: {} })
+    if (!root.lastGoodStatus)
+      root.lastGoodStatus = clone(root.status)
+    var domain = root.domainFor(args)
+    var snaps = clone(root.domainSnapshot) || ({})
+    if (!snaps[domain])
+      snaps[domain] = clone(root.status)
+    root.domainSnapshot = snaps
+    if (args[0] === "layout") {
+      var layout = root.layoutFromName(args[1])
+      if (layout) {
+        next.layout = layout
+        root.layoutFamily = layout.family
+        root.layoutLabel = layout.label
+        root.barGlyph = glyphFor(layout.family)
+      }
+    } else if (args[0] === "input") {
+      var rawIn = { dp: 0x0F, hdmi1: 0x11, hdmi2: 0x12, hdmi3: 0x32 }[String(args[1])]
+      var labelsIn = { dp: "DisplayPort", hdmi1: "HDMI 1", hdmi2: "HDMI 2", hdmi3: "HDMI 3" }
+      next.input = { raw: rawIn, label: labelsIn[String(args[1])] || String(args[1]) }
+    } else if (args[0] === "audio") {
+      var pane = Number(args[1])
+      next.audio = { raw: pane, pane: pane, label: { 0: "Left / main", 1: "Middle", 2: "Right" }[pane] }
+    } else if (args[0] === "pane-input") {
+      var rawPane = { dp: 0x10, hdmi1: 0x00, hdmi2: 0x01, hdmi3: 0x02 }[String(args[2])]
+      var panes = clone(next.paneSources) || ({})
+      panes[String(args[1])] = rawPane
+      panes.labels = panes.labels || ({})
+      panes.labels[String(args[1])] = { dp: "DisplayPort", hdmi1: "HDMI 1", hdmi2: "HDMI 2", hdmi3: "HDMI 3" }[String(args[2])]
+      next.paneSources = panes
+      if (rawPane !== undefined) root.rememberPaneSource(args[1], rawPane)
+    } else if (args[0] === "lighting") {
+      var lighting = clone(next.lighting) || ({})
+      if (args[1] === "power") {
+        var manual = String(args[2]) === "manual" || String(args[2]) === "on" || String(args[2]) === "1"
+        lighting.power = manual ? 1 : 0
+        lighting.powerLabel = manual ? "Manual" : "Off"
+        lighting.coresync = false
+      } else if (args[1] === "effect" || args[1] === "mode") {
+        lighting.effect = Number(args[2])
+        lighting.colorApplicable = lighting.power === 1 && (lighting.effect === 2 || lighting.effect === 3 || lighting.effect === 5)
+      } else if (args[1] === "color") {
+        var effect = lighting.effect === null || lighting.effect === undefined ? null : Number(lighting.effect)
+        if (lighting.power === 1 && (effect === 0 || effect === 1 || effect === 4)) {
+          lighting.effect = 3
+          lighting.effectLabel = "Static"
+        }
+        lighting.color = Number(args[2])
+        lighting.colorApplicable = true
+      }
+      next.lighting = lighting
+    }
+    root.status = next
+    root.markPending(domain, true)
+    root.pendingAction = root.actionLabel(args)
+  }
+
+  function revertDomain(domain) {
+    var snaps = root.domainSnapshot || ({})
+    var snap = snaps[domain] || root.lastGoodStatus
+    if (snap) {
+      var restored = clone(root.status) || ({})
+      if (domain === "layout" && snap.layout) {
+        restored.layout = clone(snap.layout)
+        root.layoutFamily = String(snap.layout.family || root.layoutFamily)
+        root.layoutLabel = String(snap.layout.label || root.layoutLabel)
+        root.barGlyph = glyphFor(root.layoutFamily)
+      } else if (domain === "input" && snap.input) {
+        restored.input = clone(snap.input)
+      } else if (domain === "audio" && snap.audio) {
+        restored.audio = clone(snap.audio)
+      } else if (String(domain).indexOf("pane-input:") === 0 && snap.paneSources) {
+        restored.paneSources = clone(snap.paneSources)
+      } else if ((domain === "power" || domain === "effect" || domain === "color") && snap.lighting) {
+        restored.lighting = clone(snap.lighting)
+      }
+      root.status = restored
+    }
+    var nextSnaps = clone(snaps) || ({})
+    delete nextSnaps[domain]
+    root.domainSnapshot = nextSnaps
+    root.markPending(domain, false)
   }
 
   function setLayout(name) {
     mutate(["layout", String(name), "--json"])
   }
   function setPaneInput(pane, source) {
-    var raw = { dp: 0x10, hdmi1: 0x00, hdmi2: 0x01, hdmi3: 0x02 }[String(source)]
-    mutate(["pane-input", String(pane), String(source), "--json"], function() {
-      if (raw !== undefined) root.rememberPaneSource(pane, raw)
-    })
+    mutate(["pane-input", String(pane), String(source), "--json"])
   }
   function setInput(source) { mutate(["input", String(source), "--json"]) }
   function setAudio(pane) { mutate(["audio", String(pane), "--json"]) }
@@ -346,48 +700,71 @@ Item {
   function dismissWriteError() { writeError = "" }
 
   function mutate(args, onSuccess) {
-    root.mutateAttempt(args, onSuccess, 0)
+    root.applyOptimistic(args)
+    root.coalesceMutation(args, onSuccess)
   }
 
   function mutateAttempt(args, onSuccess, attempt) {
     if (attempt === 0 && current && JSON.stringify(current.args) === JSON.stringify(args)) return
     pendingAction = actionLabel(args)
     enqueue(args, function(code, out, err) {
-      var parsed = null
-      try { parsed = JSON.parse(out) } catch (e) { parsed = null }
-      var errCode = parsed ? String(parsed.code || parsed.error_code || "") : ""
-      if (code !== 0 && errCode === "busy" && attempt < 2) {
-        root.mutateRetrying = true
-        root.pendingAction = actionLabel(args)
-        root.syncBusyFlags()
-        mutateRetry.pending = { args: args, onSuccess: onSuccess, attempt: attempt + 1 }
-        mutateRetry.restart()
-        return
-      }
-      root.mutateRetrying = false
-      if (code !== 0) {
-        if (parsed)
-          root.writeError = String(parsed.error || err || "Command failed")
-        else
-          root.writeError = String(err || out || "Command failed").trim()
-        root.pendingAction = ""
-      } else {
-        root.writeError = ""
-        try {
-          var okParsed = parsed || JSON.parse(out)
-          if (okParsed.lastTwoWay) root.lastTwoWay = String(okParsed.lastTwoWay)
-          if (okParsed.paneSources) {
-            var src = okParsed.paneSources
-            if (src.left !== null && src.left !== undefined) root.rememberPaneSource("left", src.left)
-            if (src.middle !== null && src.middle !== undefined) root.rememberPaneSource("middle", src.middle)
-            if (src.right !== null && src.right !== undefined) root.rememberPaneSource("right", src.right)
-          }
-        } catch (e2) {}
-        if (onSuccess) onSuccess()
-      }
+      root.finishMutation({ args: args, onSuccess: onSuccess, domain: root.domainFor(args) }, code, out, err, attempt)
+    }, "mutating")
+  }
+
+  function finishMutation(job, code, out, err, attempt) {
+    var args = job.args
+    var parsed = null
+    try { parsed = JSON.parse(out) } catch (e) { parsed = null }
+    var errCode = parsed ? String(parsed.code || parsed.error_code || "") : ""
+    if (code !== 0 && errCode === "busy" && attempt < 2) {
+      root.mutateRetrying = true
+      root.pendingAction = actionLabel(args)
       root.syncBusyFlags()
-      root.refresh()
-    })
+      mutateRetry.pending = { args: args, onSuccess: job.onSuccess, attempt: attempt + 1, domain: job.domain }
+      mutateRetry.restart()
+      return
+    }
+    root.mutateRetrying = false
+    var domain = job.domain || root.domainFor(args)
+    if (code !== 0) {
+      if (parsed)
+        root.writeError = String(parsed.error || err || "Command failed")
+      else
+        root.writeError = String(err || out || "Command failed").trim()
+      root.revertDomain(domain)
+      if (!root.anyPending())
+        root.pendingAction = ""
+    } else {
+      root.writeError = ""
+      try {
+        var okParsed = parsed || JSON.parse(out)
+        if (okParsed.lastTwoWay) root.lastTwoWay = String(okParsed.lastTwoWay)
+        if (okParsed.paneSources) {
+          var src = okParsed.paneSources
+          if (src.left !== null && src.left !== undefined) root.rememberPaneSource("left", src.left)
+          if (src.middle !== null && src.middle !== undefined) root.rememberPaneSource("middle", src.middle)
+          if (src.right !== null && src.right !== undefined) root.rememberPaneSource("right", src.right)
+        }
+        if (root.queueHasDomain(domain)) {
+          // A newer click in this domain is already queued; keep the optimistic value.
+          root.pendingAction = root.actionLabel(args)
+        } else {
+          root.markPending(domain, false)
+          root.applyMutationResult(okParsed)
+          var snaps = clone(root.domainSnapshot) || ({})
+          delete snaps[domain]
+          root.domainSnapshot = snaps
+        }
+      } catch (e2) {
+        if (!root.queueHasDomain(domain))
+          root.markPending(domain, false)
+      }
+      if (job.onSuccess) job.onSuccess()
+      if (!root.anyPending())
+        root.pendingAction = ""
+    }
+    root.syncBusyFlags()
   }
 
   Process {
@@ -435,6 +812,8 @@ Item {
       if (runner.running) runner.running = false
       root.writeError = "The monitor took too long to respond. The last command was stopped."
       root.pendingAction = ""
+      if (root.current && root.current.domain)
+        root.revertDomain(root.current.domain)
       root.finishJob(-1, "", root.writeError)
     }
   }
@@ -478,6 +857,7 @@ Item {
   }
 
   Component.onCompleted: {
+    root.syncPollInterval()
     enqueue(["config", "--json"], function(code, out) {
       try {
         var parsed = JSON.parse(out)
@@ -485,7 +865,7 @@ Item {
         if ((!root.bus || root.bus <= 0) && Number(cfg.bus) > 0) root.bus = Number(cfg.bus)
         if (cfg.lastTwoWay) root.lastTwoWay = String(cfg.lastTwoWay)
       } catch (e) {}
-    })
+    }, "polling")
     diagnose()
     refresh()
   }

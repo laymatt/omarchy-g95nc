@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # --- protocol (verified against mwd102/g95nc-ddc, ddcutil#397, lighting gist) ---
 
@@ -104,7 +104,11 @@ LIGHT_EFFECTS = {
     5: "Breathing",
 }
 COLOR_CAPABLE_EFFECTS = {2, 3, 5}
+NON_COLOR_EFFECTS = {0, 1, 4}  # Aurora, Aurora Rotation, Rainbow
+STATIC_EFFECT = 3
 LIGHT_NA = 0xFD
+LIGHT_CORE_SYNC = 0x03
+NOVERIFY_VCPS = {VCP_LAYOUT, VCP_PANE_SOURCE, VCP_LIGHT_POWER, VCP_LIGHT_EFFECT, VCP_LIGHT_COLOR}
 
 # Status readback of 0xE2 is 0x39NN, not the command value.
 E2_STATUS_TO_LAYOUT = {
@@ -350,13 +354,167 @@ def writable_config_path() -> Path:
     return base / "omarchy" / "g95nc.json"
 
 
-def save_config(updates: dict[str, Any]) -> dict[str, Any]:
+def save_config(updates: dict[str, Any], remove: list[str] | None = None) -> dict[str, Any]:
     path = writable_config_path()
     data = load_config()
     data.update(updates)
+    for key in remove or []:
+        data.pop(key, None)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return data
+
+
+def cached_auto_bus() -> int | None:
+    parsed = parse_int(load_config().get("cachedBus"))
+    if parsed is not None and parsed > 0:
+        return parsed
+    return None
+
+
+def persist_cached_bus(bus: int | None) -> None:
+    if bus is None or int(bus) <= 0:
+        return
+    try:
+        save_config({"cachedBus": int(bus)})
+    except OSError:
+        pass
+
+
+def clear_cached_bus() -> None:
+    try:
+        if "cachedBus" in load_config():
+            save_config({}, remove=["cachedBus"])
+    except OSError:
+        pass
+
+
+def is_blank(value: Any) -> bool:
+    return value is None or value == ""
+
+
+def merge_status(
+    previous: dict[str, Any] | None,
+    incoming: dict[str, Any] | None,
+    pending_domains: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge a partial/targeted status into the last known good snapshot.
+
+    Null / missing fields from a failed optional read never wipe a previously
+    valid value. Pending optimistic domains keep their local values until the
+    matching write reconciles or reverts.
+    """
+    pending = pending_domains or {}
+    if not isinstance(incoming, dict):
+        return dict(previous or {})
+    if not isinstance(previous, dict) or not previous:
+        return dict(incoming)
+
+    merged = dict(previous)
+    for key, value in incoming.items():
+        if key in {"layout", "lighting", "paneSources", "audio", "input", "firmware", "monitor", "diagnostics"}:
+            continue
+        if is_blank(value) and not is_blank(previous.get(key)):
+            continue
+        merged[key] = value
+
+    if isinstance(incoming.get("monitor"), dict):
+        merged["monitor"] = incoming["monitor"]
+    if isinstance(incoming.get("firmware"), dict):
+        merged["firmware"] = incoming["firmware"]
+    if isinstance(incoming.get("diagnostics"), dict):
+        merged["diagnostics"] = incoming["diagnostics"]
+
+    if not pending.get("layout"):
+        merged["layout"] = _merge_mapping(previous.get("layout"), incoming.get("layout"), unknown_layout=True)
+    if not pending.get("audio"):
+        merged["audio"] = _merge_mapping(previous.get("audio"), incoming.get("audio"))
+    if not pending.get("input"):
+        merged["input"] = _merge_mapping(previous.get("input"), incoming.get("input"))
+
+    lighting_pending = any(pending.get(domain) for domain in ("power", "effect", "color"))
+    if not lighting_pending:
+        merged["lighting"] = _merge_lighting(previous.get("lighting"), incoming.get("lighting"))
+    elif isinstance(previous.get("lighting"), dict):
+        merged["lighting"] = dict(previous["lighting"])
+
+    pane_pending = any(str(key).startswith("pane-input:") for key, flag in pending.items() if flag)
+    if not pane_pending:
+        merged["paneSources"] = _merge_panes(previous.get("paneSources"), incoming.get("paneSources"))
+        panes = merged.get("paneSources") if isinstance(merged.get("paneSources"), dict) else {}
+        if "paneSourcesLive" in incoming and incoming.get("paneSourcesLive") is not None:
+            merged["paneSourcesLive"] = incoming.get("paneSourcesLive")
+        elif panes:
+            merged["paneSourcesLive"] = panes.get("live")
+        if "paneSourcesEstimated" in incoming and incoming.get("paneSourcesEstimated") is not None:
+            merged["paneSourcesEstimated"] = incoming.get("paneSourcesEstimated")
+        elif panes:
+            merged["paneSourcesEstimated"] = panes.get("estimated")
+    return merged
+
+
+def _merge_mapping(previous: Any, incoming: Any, unknown_layout: bool = False) -> Any:
+    if not isinstance(incoming, dict):
+        return previous if isinstance(previous, dict) else incoming
+    if not isinstance(previous, dict):
+        return dict(incoming)
+    if unknown_layout and str(incoming.get("family") or "") in {"", "unknown"} and str(previous.get("family") or "") not in {"", "unknown"}:
+        if is_blank(incoming.get("raw")):
+            return dict(previous)
+    merged = dict(previous)
+    for key, value in incoming.items():
+        if is_blank(value) and not is_blank(previous.get(key)):
+            continue
+        merged[key] = value
+    return merged
+
+
+def _merge_lighting(previous: Any, incoming: Any) -> Any:
+    if not isinstance(incoming, dict):
+        return previous if isinstance(previous, dict) else incoming
+    if not isinstance(previous, dict):
+        return dict(incoming)
+    merged = dict(previous)
+    for key, value in incoming.items():
+        if key == "color":
+            # Color may legitimately become n/a when the effect cannot show it.
+            # A failed 0xFA read also reports color=null; keep the last good
+            # swatch when the current/previous effect can still show color.
+            if value is None and incoming.get("colorApplicable") is False:
+                effect = incoming.get("effect")
+                if effect is None:
+                    effect = previous.get("effect")
+                if effect in COLOR_CAPABLE_EFFECTS and previous.get("color") is not None:
+                    continue
+                merged[key] = None
+                continue
+            if is_blank(value) and not is_blank(previous.get(key)):
+                continue
+        elif key == "effect":
+            if is_blank(value) and not is_blank(previous.get(key)):
+                continue
+        elif is_blank(value) and key not in {"colorApplicable", "coresync"} and not is_blank(previous.get(key)):
+            continue
+        merged[key] = value
+    return merged
+
+
+def _merge_panes(previous: Any, incoming: Any) -> Any:
+    if not isinstance(incoming, dict):
+        return previous if isinstance(previous, dict) else incoming
+    if not isinstance(previous, dict):
+        return dict(incoming)
+    merged = dict(previous)
+    for key, value in incoming.items():
+        if key in {"left", "middle", "right", "raw"} and is_blank(value) and not is_blank(previous.get(key)):
+            continue
+        if key == "labels" and isinstance(value, dict):
+            labels = dict(previous.get("labels") or {})
+            labels.update({k: v for k, v in value.items() if not is_blank(v)})
+            merged["labels"] = labels
+            continue
+        merged[key] = value
+    return merged
 
 
 def parse_int(value: str | int | None) -> int | None:
@@ -471,13 +629,19 @@ class Ddc:
             raise CtlError(read_fail_message(code), code="read_failed", details={"output": text.strip()})
         return parsed
 
-    def setvcp(self, code: int, value: int) -> None:
+    def setvcp(self, code: int, value: int, noverify: bool | None = None) -> None:
         if code == VCP_LAYOUT and (value & 0xFF) == FORBIDDEN_LAYOUT:
             raise CtlError(
                 "That layout blanks the screen on this monitor and is blocked.",
                 code="forbidden_layout",
             )
-        proc = self.run(["setvcp", f"0x{code:02X}", f"0x{value:04X}" if value > 0xFF else f"0x{value:02X}"])
+        args = ["setvcp", f"0x{code:02X}", f"0x{value:04X}" if value > 0xFF else f"0x{value:02X}"]
+        use_noverify = code in NOVERIFY_VCPS if noverify is None else bool(noverify)
+        if use_noverify:
+            # Manufacturer readback is a status/marker, not the written value.
+            # Confirm later with our own settle + targeted G95NC decode.
+            args.append("--noverify")
+        proc = self.run(args)
         text = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if proc.returncode != 0:
             classify_ddc_failure(text, vcp=code)
@@ -989,11 +1153,13 @@ def encode_pane_source(pane: int, source: int) -> int:
 
 
 class Controller:
-    def __init__(self, ddc: Ddc, bus_override: int | None, force: bool = False):
+    def __init__(self, ddc: Ddc, bus_override: int | None, force: bool = False, bus_explicit: bool = False):
         self.ddc = ddc
         self.bus_override = bus_override
         self.force = force
+        self.bus_explicit = bus_explicit
         self.monitor: dict[str, Any] | None = None
+        self.used_cached_bus = False
 
     def detect(self) -> dict[str, Any]:
         i2c = i2c_diagnostics()
@@ -1070,22 +1236,62 @@ class Controller:
                 details=details,
             )
         self.monitor = chosen
+        if chosen.get("bus") is not None:
+            persist_cached_bus(int(chosen["bus"]))
         payload = {"ok": True, "monitor": chosen, "displays": displays, "i2c": i2c}
         if warning:
             payload["warning"] = warning
         return payload
 
+    def _stub_monitor(self, bus: int) -> dict[str, Any]:
+        return {
+            "bus": bus,
+            "i2c": f"/dev/i2c-{bus}",
+            "mfg": "SAM",
+            "model": "Odyssey G95NC",
+            "product": None,
+            "pnp": "",
+            "is_g95nc": True,
+            "cached": True,
+        }
+
     def ensure(self) -> dict[str, Any]:
-        if self.monitor is None:
-            self.detect()
+        if self.monitor is not None:
+            return self.monitor
+        bus = self.bus_override if self.bus_override is not None else cached_auto_bus()
+        if bus is not None:
+            self.ddc.bus = int(bus)
+            self.monitor = self._stub_monitor(int(bus))
+            self.used_cached_bus = not self.bus_explicit
+            return self.monitor
+        self.detect()
         assert self.monitor is not None
         return self.monitor
+
+    def recover_bus(self) -> dict[str, Any]:
+        """Drop a stale cached bus and re-run detect."""
+        if not self.bus_explicit:
+            clear_cached_bus()
+        self.monitor = None
+        self.ddc.bus = self.bus_override if self.bus_explicit else None
+        self.used_cached_bus = False
+        return self.detect()
 
     def read_optional(self, code: int) -> int | None:
         try:
             current, _maximum = self.ddc.getvcp(code)
             return current
         except CtlError as exc:
+            cached = bool(self.used_cached_bus or (self.monitor and self.monitor.get("cached")))
+            if exc.code in {"not_found", "busy", "timeout", "read_failed"} and cached:
+                try:
+                    self.recover_bus()
+                    current, _maximum = self.ddc.getvcp(code)
+                    return current
+                except CtlError as retry_exc:
+                    if retry_exc.code in {"unsupported_vcp", "read_failed"}:
+                        return None
+                    raise
             if exc.code in {"unsupported_vcp", "read_failed"}:
                 return None
             raise
@@ -1102,11 +1308,17 @@ class Controller:
             raw, _ = self.ddc.getvcp(VCP_LAYOUT)
             supported = True
         except CtlError as exc:
-            error = str(exc)
-            if exc.code == "unsupported_vcp":
-                supported = False
-            elif exc.code in {"i2c_permission", "missing_ddcutil", "not_found", "busy"}:
-                raise
+            cached = bool(self.used_cached_bus or (self.monitor and self.monitor.get("cached")))
+            if cached and exc.code in {"not_found", "busy", "timeout", "read_failed"}:
+                self.recover_bus()
+                raw, _ = self.ddc.getvcp(VCP_LAYOUT)
+                supported = True
+            else:
+                error = str(exc)
+                if exc.code == "unsupported_vcp":
+                    supported = False
+                elif exc.code in {"i2c_permission", "missing_ddcutil", "not_found", "busy"}:
+                    raise
         firmware = os.environ.get("G95NC_FIRMWARE", "").strip() or None
         ok = firmware_ok(firmware)
         if supported is False:
@@ -1151,8 +1363,11 @@ class Controller:
         estimated = bool(panes.get("marker"))
         panes["estimated"] = estimated
         panes["live"] = pane_raw is not None and not estimated
+        if self.ddc.bus:
+            persist_cached_bus(int(self.ddc.bus))
         return {
             "ok": diagnostics["ok"] or fw.get("vcpSupported") is True,
+            "partial": False,
             "monitor": monitor,
             "bus": self.ddc.bus,
             "firmware": fw,
@@ -1170,15 +1385,7 @@ class Controller:
                 "raw": inp,
                 "label": SINGLE_INPUT_LABELS.get(inp) if inp is not None else None,
             },
-            "lighting": {
-                "power": light_power,
-                "powerLabel": {0: "Off", 1: "Manual", 3: "CoreSync"}.get(light_power if light_power is not None else -1, "Unknown"),
-                "effect": None if light_effect in {None, LIGHT_NA} else light_effect,
-                "effectLabel": LIGHT_EFFECTS.get(light_effect) if light_effect not in {None, LIGHT_NA} else None,
-                "color": light_color_value if color_applicable else None,
-                "colorApplicable": color_applicable,
-                "coresync": light_power == 3,
-            },
+            "lighting": self.lighting_payload(light_power, light_effect, light_color),
             "diagnostics": diagnostics,
         }
 
@@ -1241,16 +1448,56 @@ class Controller:
         })
         return payload
 
+    def lighting_payload(self, light_power: int | None, light_effect: int | None, light_color: int | None) -> dict[str, Any]:
+        light_color_value = valid_light_color(light_color)
+        color_applicable = (
+            light_power == 1
+            and light_effect in COLOR_CAPABLE_EFFECTS
+            and light_color_value is not None
+        )
+        return {
+            "power": light_power,
+            "powerLabel": {0: "Off", 1: "Manual", 3: "CoreSync"}.get(light_power if light_power is not None else -1, "Unknown"),
+            "effect": None if light_effect in {None, LIGHT_NA} else light_effect,
+            "effectLabel": LIGHT_EFFECTS.get(light_effect) if light_effect not in {None, LIGHT_NA} else None,
+            "color": light_color_value if color_applicable else None,
+            "colorApplicable": color_applicable,
+            "coresync": light_power == LIGHT_CORE_SYNC,
+        }
+
+    def read_lighting(self) -> dict[str, Any]:
+        light_power = lighting_byte(self.read_optional(VCP_LIGHT_POWER))
+        light_effect = lighting_byte(self.read_optional(VCP_LIGHT_EFFECT))
+        light_color = lighting_byte(self.read_optional(VCP_LIGHT_COLOR))
+        return self.lighting_payload(light_power, light_effect, light_color)
+
+    def require_lighting_writable(self) -> int | None:
+        power = lighting_byte(self.read_optional(VCP_LIGHT_POWER))
+        if power == LIGHT_CORE_SYNC:
+            raise CtlError(
+                "CoreSync is on. Turn it off in the monitor menu before lighting can be changed here.",
+                code="coresync",
+            )
+        return power
+
     def recover_after_write(self, reader):
         timeout = reenum_timeout()
         deadline = time.monotonic() + timeout
+        attempted_redetect = False
         while True:
             try:
-                self.monitor = None
                 return reader(), False
             except CtlError as exc:
                 if exc.code not in {"not_found", "busy", "timeout", "read_failed"}:
                     raise
+                if not attempted_redetect:
+                    attempted_redetect = True
+                    try:
+                        self.recover_bus()
+                        return reader(), False
+                    except CtlError as retry_exc:
+                        if retry_exc.code not in {"not_found", "busy", "timeout", "read_failed"}:
+                            raise
                 if time.monotonic() >= deadline:
                     return None, True
                 sleep_for("reenum")
@@ -1282,6 +1529,7 @@ class Controller:
         layout, pending = self.recover_after_write(self.current_layout)
         payload: dict[str, Any] = {
             "ok": True,
+            "partial": True,
             "writes": [f"0x{v:02X}" for v in writes],
             "layout": layout or decode_layout(None),
         }
@@ -1312,13 +1560,20 @@ class Controller:
             pass
 
         def read_panes() -> dict[str, Any]:
-            layout = self.current_layout()
             raw = self.read_optional(VCP_PANE_SOURCE)
-            return {"layout": layout, "paneSources": decode_pane_sources(raw, layout)}
+            panes = decode_pane_sources(raw, {"family": ""})
+            panes[PANE_INDEX.get(pane, "left")] = source
+            panes["labels"] = {
+                pane_name: PANE_SOURCE_LABELS.get(panes[pane_name])
+                for pane_name in ("left", "middle", "right")
+                if panes.get(pane_name) is not None
+            }
+            return {"paneSources": panes}
 
         readback, pending = self.recover_after_write(read_panes)
         payload: dict[str, Any] = {
             "ok": True,
+            "partial": True,
             "pane": pane,
             "source": source,
             "encoded": f"0x{value:04X}",
@@ -1352,7 +1607,16 @@ class Controller:
             return {"input": raw, "label": SINGLE_INPUT_LABELS.get(raw) if raw is not None else SINGLE_INPUT_LABELS.get(source)}
 
         readback, pending = self.recover_after_write(read_input)
-        payload: dict[str, Any] = {"ok": True, "input": source, "label": SINGLE_INPUT_LABELS.get(source)}
+        raw = source
+        label = SINGLE_INPUT_LABELS.get(source)
+        if readback and readback.get("input") is not None:
+            raw = readback.get("input")
+            label = readback.get("label") or label
+        payload: dict[str, Any] = {
+            "ok": True,
+            "partial": True,
+            "input": {"raw": raw, "label": label},
+        }
         if readback:
             payload["readback"] = readback
         if pending:
@@ -1366,13 +1630,31 @@ class Controller:
             raise CtlError("Audio source must be pane 0, 1, or 2.", code="bad_argument")
         self.ddc.setvcp(VCP_AUDIO, pane)
         sleep_for("write")
-        return {"ok": True, "audio": pane}
+
+        def read_audio() -> dict[str, Any]:
+            raw = self.read_optional(VCP_AUDIO)
+            value = raw if raw in {0, 1, 2} else pane
+            return {
+                "raw": value,
+                "pane": value,
+                "label": {0: "Left / main", 1: "Middle", 2: "Right"}.get(value),
+            }
+
+        readback, pending = self.recover_after_write(read_audio)
+        payload: dict[str, Any] = {
+            "ok": True,
+            "partial": True,
+            "audio": readback or {"raw": pane, "pane": pane, "label": {0: "Left / main", 1: "Middle", 2: "Right"}.get(pane)},
+        }
+        if pending:
+            payload["pending"] = True
+        return payload
 
     def lighting(self, action: str, value: str | None) -> dict[str, Any]:
         self.ensure()
         if action in {"status", ""}:
-            st = self.status()
-            return {"ok": True, "lighting": st["lighting"]}
+            lighting = self.read_lighting()
+            return {"ok": True, "partial": True, "lighting": lighting}
         if action in {"power", "on", "off", "manual"}:
             if action == "on" or action == "manual" or (action == "power" and value in {"on", "manual", "1"}):
                 code = 0x01
@@ -1380,25 +1662,94 @@ class Controller:
                 code = 0x00
             else:
                 raise CtlError("Lighting power must be off or manual.", code="bad_argument")
+            self.require_lighting_writable()
             self.ddc.setvcp(VCP_LIGHT_POWER, code)
             sleep_for("write")
-            return {"ok": True, "power": code}
+            def read_power() -> dict[str, Any]:
+                light_power = lighting_byte(self.read_optional(VCP_LIGHT_POWER))
+                value = light_power if light_power is not None else code
+                return {
+                    "power": value,
+                    "powerLabel": {0: "Off", 1: "Manual", 3: "CoreSync"}.get(value if value is not None else -1, "Unknown"),
+                    "coresync": value == LIGHT_CORE_SYNC,
+                }
+
+            lighting, pending = self.recover_after_write(read_power)
+            payload = {
+                "ok": True,
+                "partial": True,
+                "power": code,
+                "lighting": lighting or {
+                    "power": code,
+                    "powerLabel": {0: "Off", 1: "Manual"}.get(code, "Unknown"),
+                    "coresync": False,
+                },
+            }
+            if pending:
+                payload["pending"] = True
+            return payload
         if action in {"effect", "mode"}:
             if value is None:
                 raise CtlError("lighting effect needs a mode 0–5.", code="bad_argument")
             effect = resolve_effect(value)
+            self.require_lighting_writable()
             self.ddc.setvcp(VCP_LIGHT_EFFECT, effect)
             sleep_for("write")
-            return {"ok": True, "effect": effect, "label": LIGHT_EFFECTS[effect]}
+            def read_effect() -> dict[str, Any]:
+                light_effect = lighting_byte(self.read_optional(VCP_LIGHT_EFFECT))
+                light_color = lighting_byte(self.read_optional(VCP_LIGHT_COLOR))
+                return self.lighting_payload(1, light_effect if light_effect is not None else effect, light_color)
+
+            lighting, pending = self.recover_after_write(read_effect)
+            payload = {
+                "ok": True,
+                "partial": True,
+                "effect": effect,
+                "label": LIGHT_EFFECTS[effect],
+                "lighting": lighting or self.lighting_payload(1, effect, None),
+            }
+            if pending:
+                payload["pending"] = True
+            return payload
         if action == "color":
             if value is None:
                 raise CtlError("lighting color needs a value 0–51.", code="bad_argument")
             parsed = parse_int(value)
             if parsed is None or not 0 <= parsed <= 51:
                 raise CtlError("Lighting color must be 0–51.", code="bad_argument")
+            power = self.require_lighting_writable()
+            switched_effect = False
+            current_effect = lighting_byte(self.read_optional(VCP_LIGHT_EFFECT))
+            if power == 1 and current_effect in NON_COLOR_EFFECTS:
+                self.ddc.setvcp(VCP_LIGHT_EFFECT, STATIC_EFFECT)
+                switched_effect = True
+                sleep_for("write")
             self.ddc.setvcp(VCP_LIGHT_COLOR, parsed)
             sleep_for("write")
-            return {"ok": True, "color": parsed}
+
+            def read_color() -> dict[str, Any]:
+                light_color = lighting_byte(self.read_optional(VCP_LIGHT_COLOR))
+                light_effect = STATIC_EFFECT if switched_effect else current_effect
+                if switched_effect:
+                    read_effect = lighting_byte(self.read_optional(VCP_LIGHT_EFFECT))
+                    if read_effect is not None:
+                        light_effect = read_effect
+                if light_color is None:
+                    light_color = parsed
+                return self.lighting_payload(power if power is not None else 1, light_effect, light_color)
+
+            lighting, pending = self.recover_after_write(read_color)
+            payload = {
+                "ok": True,
+                "partial": True,
+                "color": parsed,
+                "effect": STATIC_EFFECT if switched_effect else current_effect,
+                "switchedEffect": switched_effect,
+                "lighting": lighting or self.lighting_payload(power, STATIC_EFFECT if switched_effect else current_effect, parsed),
+            }
+            if pending:
+                payload["pending"] = True
+            return payload
         raise CtlError("lighting action must be status, power, effect, or color.", code="bad_argument")
 
     def _require_pbp_firmware(self) -> None:
@@ -1510,14 +1861,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 def handle_config(args: argparse.Namespace) -> dict[str, Any]:
     updates: dict[str, Any] = {}
+    remove: list[str] = []
     if args.set_bus is not None:
         updates["bus"] = int(args.set_bus) if args.set_bus > 0 else 0
+        if args.set_bus <= 0:
+            remove.append("cachedBus")
+        else:
+            updates["cachedBus"] = int(args.set_bus)
     if args.set_two_way:
         key = str(args.set_two_way).strip().lower()
         if key not in {"pbp", "5050", "219", "uneven", "last"}:
             raise CtlError("last 2-way split must be pbp, 5050, 219, or uneven.", code="bad_argument")
         updates["lastTwoWay"] = "pbp" if key == "last" else key
-    data = save_config(updates) if updates else load_config()
+    data = save_config(updates, remove=remove) if updates or remove else load_config()
     return {"ok": True, "config": data, "path": str(writable_config_path())}
 
 
@@ -1528,8 +1884,10 @@ def main(argv: list[str] | None = None) -> int:
     force = bool(args.force or getattr(args, "force_cmd", False) or env_flag("G95NC_FORCE"))
 
     install_signal_handlers()
-    ddc = Ddc(resolve_ddcutil(args.ddcutil), resolve_bus(args.bus))
-    ctl = Controller(ddc, ddc.bus, force=force)
+    resolved_bus = resolve_bus(args.bus)
+    bus_explicit = resolved_bus is not None
+    ddc = Ddc(resolve_ddcutil(args.ddcutil), resolved_bus)
+    ctl = Controller(ddc, ddc.bus, force=force, bus_explicit=bus_explicit)
     try:
         with I2CLock():
             if args.cmd == "detect":

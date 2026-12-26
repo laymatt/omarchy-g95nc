@@ -107,15 +107,23 @@ def check_qml_syntax(path: Path) -> None:
     if rel.endswith("Panel.qml") and "Flickable" not in text:
         fail("Panel.qml must wrap the popover body in a Flickable")
     if rel.endswith("PopupBody.qml"):
-        for needle in ("hasCursor", "PanelSlider", "writeError", "2-way (last used)", "PIP WINDOW", "ensureCursorVisible", "clampCursor", "colorApplicable", "colorControlsEnabled", "Color  ·  n/a", "service.mutating", "colorHintVisible", "last set", "paneSourcesEstimated"):
+        for needle in ("hasCursor", "PanelSlider", "writeError", "2-way (last used)", "PIP WINDOW", "ensureCursorVisible", "clampCursor", "colorApplicable", "colorControlsEnabled", "Color  ·  n/a", "colorHintVisible", "last set", "paneSourcesEstimated", "Applying…", "ListModel"):
             if needle not in text:
                 fail(f"ui/PopupBody.qml missing {needle}")
         if "Number(root.lighting.color || 0)" in text:
             fail("ui/PopupBody.qml still binds the color slider through lighting.color || 0")
         if "controlsEnabled: !!(service && !service.busy)" in text:
             fail("ui/PopupBody.qml still gates controls on service.busy")
-        if "!service.mutating" not in text:
-            fail("ui/PopupBody.qml must gate interactive controls on !service.mutating")
+        if "controlsEnabled: !!(service && !service.mutating)" in text or "!service.mutating" in text:
+            fail("ui/PopupBody.qml must keep interactive controls clickable while a write is in flight")
+        if re.search(r"onHovered\s*:", text) and "pointCursor" in text:
+            fail("ui/PopupBody.qml onHovered must not stick the keyboard cursor")
+        if "pointCursor" in text:
+            fail("ui/PopupBody.qml must not move the keyboard cursor from mouse hover")
+        if re.search(r"visible:\s*!root\.(controlsEnabled|lightingWritable|colorControlsEnabled)", text):
+            fail("ui/PopupBody.qml still draws disabled-state sibling outline overlays")
+        if "opacity:" in text:
+            fail("ui/PopupBody.qml must not fade disabled controls with opacity")
         if "visible: !root.colorControlsEnabled" in text and "colorHintVisible" not in text:
             fail("ui/PopupBody.qml color n/a hint must not depend on mutating/controlsEnabled")
         apply_bus = text.split("function applyBus", 1)[-1].split("function nudgeColor", 1)[0]
@@ -133,9 +141,11 @@ def check_qml_syntax(path: Path) -> None:
             if "color: root.ink" not in snippet:
                 fail("every PanelSectionHeader must set color: root.ink")
     if rel.endswith("Service.qml"):
-        for needle in ("writeError", "onRunningChanged", "watchdog", "pendingAction", "lastTwoWay", "watchdogMs", "normalizeLighting", "colorApplicable", "mutating", "polling", "syncBusyFlags", "mutateAttempt", "mutateRetry"):
+        for needle in ("writeError", "onRunningChanged", "watchdog", "pendingAction", "lastTwoWay", "watchdogMs", "normalizeLighting", "colorApplicable", "mutating", "polling", "syncBusyFlags", "mutateAttempt", "mutateRetry", "pendingDomains", "coalesceMutation", "applyOptimistic", "mergeStatus", "popoverOpen", "setPopoverOpen", "lastGoodStatus"):
             if needle not in text:
                 fail(f"Service.qml missing {needle}")
+        if "root.refresh()" in text.split("function finishMutation", 1)[-1].split("Process {", 1)[0]:
+            fail("Service.qml must merge targeted write results instead of forcing a full status refresh")
         set_layout = text.split("function setLayout", 1)[-1].split("function setPaneInput", 1)[0]
         if "lastTwoWay" in set_layout:
             fail("Service.qml must not set lastTwoWay before a layout write succeeds")
@@ -153,7 +163,7 @@ def check_qml_syntax(path: Path) -> None:
         if "n > 0" in persist_bus:
             fail("Service.qml persistBus must allow clearing the bus override with 0")
     if rel.endswith("Panel.qml"):
-        for needle in ("onMoveRequested", "onActivateRequested", "Single"):
+        for needle in ("onMoveRequested", "onActivateRequested", "Single", "setPopoverOpen"):
             if needle not in text:
                 fail(f"Panel.qml missing {needle}")
         opened = text.split("onOpenedChanged", 1)[-1]

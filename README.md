@@ -39,7 +39,7 @@ omarchy plugin add https://github.com/laymatt/omarchy-g95nc.git --enable
 
 **Diagnostics**
 
-The popover reports missing `ddcutil`, `/dev/i2c-*` permission problems, a missing G95NC, and firmware below 1009.2. You can type a bus override if auto-detect misses the panel.
+The popover reports missing `ddcutil`, `/dev/i2c-*` permission problems, a missing G95NC, and firmware below 1009.2. You can type a bus override if auto-detect misses the panel. After the first successful detect, the I2C bus is cached so later clicks skip `ddcutil detect`. Status polling runs at the configured interval while the popover is open and slows to about 50 seconds while it is closed. Picking a lighting color on Aurora, Aurora Rotation, or Rainbow switches the effect to Static first. CoreSync stays read-only.
 
 US units ignore a direct jump into a specific 2-way split unless the panel is already in 2-way PBP, so the controller sends `0x01` first, then `0x03` / `0x04` / `0x05`. That includes Single, PIP, 3PBP, and unknown starting layouts. Layout `0x02` is rejected: it blanks the screen on `LS57CG952NNXZA`.
 
