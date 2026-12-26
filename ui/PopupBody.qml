@@ -21,8 +21,29 @@ ColumnLayout {
   readonly property var layout: status && status.layout ? status.layout : ({ family: "unknown", panes: [], label: "Unknown" })
   readonly property var lighting: status && status.lighting ? status.lighting : ({})
   readonly property var paneSources: status && status.paneSources ? status.paneSources : ({})
-  readonly property bool controlsEnabled: !!(service && !service.busy)
+  readonly property bool controlsEnabled: !!(service && !service.mutating)
   readonly property bool lightingWritable: controlsEnabled && lighting.power === 1 && !lighting.coresync
+  readonly property bool paneSourcesEstimated: !!(status && (status.paneSourcesEstimated === true || (status.paneSources && status.paneSources.estimated === true)))
+  readonly property bool colorHintVisible: {
+    if (!root.status) return false
+    if (root.lighting.coresync) return false
+    if (root.lighting.power !== 1) return true
+    return root.lighting.colorApplicable === false || !root.colorApplicable
+  }
+  readonly property bool colorApplicable: {
+    if (root.lighting.colorApplicable === false) return false
+    var current = root.lighting.color
+    if (current === null || current === undefined) return false
+    var n = Number(current)
+    return isFinite(n) && n >= 0 && n <= 51 && n !== 0xFD && root.lighting.power === 1
+  }
+  readonly property bool colorControlsEnabled: lightingWritable && colorApplicable
+  readonly property int colorSliderValue: {
+    if (!root.colorApplicable) return 0
+    var n = Number(root.lighting.color)
+    if (!isFinite(n) || n < 0 || n > 51) return 0
+    return n
+  }
   readonly property var issues: {
     var list = []
     var seen = ({})
@@ -131,11 +152,13 @@ ColumnLayout {
       for (var e = 0; e < 6; e++)
         effects.push({ kind: "effect", id: String(e) })
       rows = rows.concat(chunk(effects, 2))
-      var swatches = []
-      for (var c = 0; c < root.colorSwatches.length; c++)
-        swatches.push({ kind: "swatch", id: String(root.colorSwatches[c].id), index: c })
-      rows.push(swatches)
-      rows.push([{ kind: "slider", id: "color" }])
+      if (root.colorApplicable) {
+        var swatches = []
+        for (var c = 0; c < root.colorSwatches.length; c++)
+          swatches.push({ kind: "swatch", id: String(root.colorSwatches[c].id), index: c })
+        rows.push(swatches)
+        rows.push([{ kind: "slider", id: "color" }])
+      }
     }
     return rows
   }
@@ -152,14 +175,20 @@ ColumnLayout {
 
   function paneSourceLabel(paneId) {
     var labels = root.paneSources.labels || ({})
-    if (labels[paneId]) return labels[paneId]
-    var raw = root.paneSources[paneId]
-    if (raw === null || raw === undefined) return "n/a"
-    if (raw === 0x10) return "DisplayPort"
-    if (raw === 0x00) return "HDMI 1"
-    if (raw === 0x01) return "HDMI 2"
-    if (raw === 0x02) return "HDMI 3"
-    return "n/a"
+    var label = ""
+    if (labels[paneId]) label = labels[paneId]
+    else {
+      var raw = root.paneSources[paneId]
+      if (raw === null || raw === undefined) return "n/a"
+      if (raw === 0x10) label = "DisplayPort"
+      else if (raw === 0x00) label = "HDMI 1"
+      else if (raw === 0x01) label = "HDMI 2"
+      else if (raw === 0x02) label = "HDMI 3"
+      else return "n/a"
+    }
+    if (root.paneSourcesEstimated && label !== "n/a")
+      return label + " · last set"
+    return label
   }
 
   function sourceActive(paneId, raw) {
@@ -173,8 +202,9 @@ ColumnLayout {
   }
 
   function colorHeader() {
-    var current = root.lighting.color
-    if (current === null || current === undefined) return "Color"
+    if (!root.colorApplicable) return "Color  ·  n/a"
+    var current = Number(root.lighting.color)
+    if (!isFinite(current) || current < 0 || current > 51) return "Color  ·  n/a"
     for (var i = 0; i < root.colorSwatches.length; i++) {
       if (root.colorSwatches[i].id === current)
         return "Color · " + root.colorSwatches[i].name
@@ -317,24 +347,29 @@ ColumnLayout {
       root.service.setLightPower(row.id)
     else if (row.kind === "effect" && root.lightingWritable && root.service)
       root.service.setLightEffect(row.id)
-    else if (row.kind === "swatch" && root.lightingWritable && root.service)
+    else if (row.kind === "swatch" && root.colorControlsEnabled && root.service)
       root.service.setLightColor(row.id)
   }
 
   function applyBus() {
-    var n = parseInt(root.busDraft, 10)
-    if (root.service && n > 0) {
-      if (typeof root.service.persistBus === "function") root.service.persistBus(n)
-      else {
-        root.service.bus = n
-        root.service.diagnose()
-        root.service.refresh()
-      }
+    if (!root.service) return
+    var text = String(root.busDraft || "").trim()
+    var n = 0
+    if (text !== "") {
+      n = parseInt(text, 10)
+      if (!isFinite(n) || n < 0) return
+    }
+    if (typeof root.service.persistBus === "function") root.service.persistBus(n)
+    else {
+      root.service.bus = n
+      root.service.diagnose()
+      root.service.refresh()
     }
   }
 
   function nudgeColor(delta) {
-    var current = Number(root.lighting.color || 0)
+    if (!root.colorControlsEnabled) return
+    var current = root.colorSliderValue
     var next = Math.max(0, Math.min(51, current + delta))
     if (root.service) root.service.setLightColor(String(next))
   }
@@ -348,7 +383,7 @@ ColumnLayout {
       if (!root.service) return "Starting…"
       var bits = [String(root.layout.label || "Unknown")]
       if (root.service.pendingAction) bits.push(root.service.pendingAction)
-      else if (root.service.busy) bits.push("Working…")
+      else if (root.service.mutating) bits.push("Working…")
       if (root.twoWayUnknown()) bits.push("2-way split")
       return bits.join(" · ")
     }
@@ -410,7 +445,7 @@ ColumnLayout {
       Layout.fillWidth: true
       wrapMode: Text.WordWrap
       textFormat: Text.PlainText
-      text: "If auto-detect misses the panel, enter the I2C bus number from the display list."
+      text: "If auto-detect misses the panel, enter the I2C bus number from the display list. Enter 0 to return to auto-detect."
       color: root.ink
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -423,7 +458,7 @@ ColumnLayout {
         Layout.fillWidth: true
         foreground: root.ink
         font.family: root.fontFamily
-        placeholderText: "Bus number"
+        placeholderText: "Bus number or 0 for auto"
         text: root.busDraft
         onTextEdited: root.busDraft = text
       }
@@ -810,12 +845,12 @@ ColumnLayout {
           height: Style.space(22)
           radius: Style.space(4)
           color: modelData.color
-          border.width: (root.lighting.color === modelData.id || root.cursorHere("swatch", String(modelData.id))) ? 2 : 1
-          border.color: root.lighting.color === modelData.id ? Commons.Color.accent : root.ink
+          border.width: ((root.colorApplicable && root.lighting.color === modelData.id) || root.cursorHere("swatch", String(modelData.id))) ? 2 : 1
+          border.color: (root.colorApplicable && root.lighting.color === modelData.id) ? Commons.Color.accent : root.ink
           Rectangle {
             anchors.fill: parent
             anchors.margins: -2
-            visible: modelData.color === "#202020" || !root.lightingWritable
+            visible: modelData.color === "#202020" || !root.colorControlsEnabled
             color: "transparent"
             border.width: 1
             border.color: root.ink
@@ -823,7 +858,7 @@ ColumnLayout {
           }
           MouseArea {
             anchors.fill: parent
-            enabled: root.lightingWritable
+            enabled: root.colorControlsEnabled
             cursorShape: Qt.PointingHandCursor
             onClicked: if (root.service) root.service.setLightColor(String(parent.modelData.id))
             onContainsMouseChanged: if (containsMouse) root.pointCursor("swatch", String(parent.modelData.id))
@@ -844,7 +879,7 @@ ColumnLayout {
           bordered: true
           foreground: root.ink
           fontFamily: root.fontFamily
-          enabled: root.lightingWritable
+          enabled: root.colorControlsEnabled
           hasCursor: root.cursorHere("slider", "color")
           onClicked: root.nudgeColor(-1)
           onHovered: function(isHovered) { if (isHovered) root.pointCursor("slider", "color") }
@@ -852,7 +887,7 @@ ColumnLayout {
         }
         Rectangle {
           anchors.fill: parent
-          visible: !root.lightingWritable
+          visible: !root.colorControlsEnabled
           color: "transparent"
           border.width: 1
           border.color: root.ink
@@ -866,10 +901,10 @@ ColumnLayout {
         maximum: 51
         step: 1
         integer: true
-        value: Math.max(0, Math.min(51, Number(root.lighting.color || 0)))
-        enabled: root.lightingWritable
+        value: root.colorSliderValue
+        enabled: root.colorControlsEnabled
         onReleased: function(v) {
-          if (root.service) root.service.setLightColor(String(Math.round(v)))
+          if (root.colorControlsEnabled && root.service) root.service.setLightColor(String(Math.round(v)))
         }
       }
       Item {
@@ -881,13 +916,13 @@ ColumnLayout {
           bordered: true
           foreground: root.ink
           fontFamily: root.fontFamily
-          enabled: root.lightingWritable
+          enabled: root.colorControlsEnabled
           onClicked: root.nudgeColor(1)
           onHovered: function(isHovered) { if (isHovered) root.pointCursor("slider", "color") }
         }
         Rectangle {
           anchors.fill: parent
-          visible: !root.lightingWritable
+          visible: !root.colorControlsEnabled
           color: "transparent"
           border.width: 1
           border.color: root.ink
@@ -896,11 +931,13 @@ ColumnLayout {
       }
     }
     Text {
-      visible: !root.lightingWritable
+      visible: root.colorHintVisible
       Layout.fillWidth: true
       wrapMode: Text.WordWrap
       textFormat: Text.PlainText
-      text: "Lighting color is n/a until Core Lighting is set to Manual."
+      text: root.lighting.power === 1
+        ? "Lighting color is n/a for this effect. Comet, Static, and Breathing use a single color."
+        : "Lighting color is n/a until Core Lighting is set to Manual."
       color: root.ink
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall

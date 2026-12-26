@@ -532,6 +532,180 @@ class CtlTest(unittest.TestCase):
         saved = json.loads(cfg.read_text(encoding="utf-8"))
         self.assertEqual(saved["bus"], 7)
 
+        proc = self.run_ctl("config", "--set-bus", "0", "--json", extra_env={"G95NC_CONFIG": str(cfg)}, check=True)
+        data = self.json_out(proc)
+        self.assertEqual(data["config"]["bus"], 0)
+        saved = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved["bus"], 0)
+
+    def test_e3_marker_keeps_raw_and_estimated_metadata(self) -> None:
+        two = CTL_MOD.decode_pane_sources(0x1001, {"family": "2pbp"})
+        self.assertEqual(two["raw"], 0x1001)
+        self.assertEqual(two.get("marker"), "2pbp")
+        self.assertIsNone(two["left"])
+        self.assertNotEqual(two["left"], 0x10)
+        self.assertFalse(two.get("live"))
+        self.assertTrue(two.get("estimated"))
+
+        three = CTL_MOD.decode_pane_sources(0xC010, {"family": "3pbp"})
+        self.assertEqual(three["raw"], 0xC010)
+        self.assertEqual(three.get("marker"), "3pbp")
+        self.assertIsNone(three["left"])
+        self.assertFalse(three.get("live"))
+        self.assertTrue(three.get("estimated"))
+
+        live = CTL_MOD.decode_pane_sources(0x0010, {"family": "2pbp"})
+        self.assertEqual(live["left"], 0x00)
+        self.assertEqual(live["right"], 0x10)
+        self.assertTrue(live.get("live"))
+        self.assertFalse(live.get("estimated"))
+
+        self.state.write_text(json.dumps({
+            "e2": 0x3901, "e3": 0x1001, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 3, "fa": 8, "layout_cmd": 0x01,
+            "left": 0x10, "middle": 0x01, "right": 0x00,
+        }), encoding="utf-8")
+        proc = self.run_ctl("status", "--json", extra_env={"MOCK_DDCUTIL_TERSE": "live"}, check=True)
+        data = self.json_out(proc)
+        panes = data["paneSources"]
+        self.assertEqual(panes["raw"], 0x1001)
+        self.assertEqual(panes.get("marker"), "2pbp")
+        self.assertIsNone(panes["left"])
+        self.assertNotEqual(panes.get("left"), 0x10)
+        self.assertFalse(data.get("paneSourcesLive"))
+        self.assertTrue(data.get("paneSourcesEstimated"))
+        self.assertFalse(panes.get("live"))
+        self.assertTrue(panes.get("estimated"))
+
+        cfg = self.dir / "panes.json"
+        cfg.write_text(json.dumps({"paneSources": {"left": 0x10, "right": 0x00}}), encoding="utf-8")
+        proc = self.run_ctl(
+            "status", "--json",
+            extra_env={"G95NC_CONFIG": str(cfg), "MOCK_DDCUTIL_TERSE": "live"},
+            check=True,
+        )
+        data = self.json_out(proc)
+        panes = data["paneSources"]
+        self.assertEqual(panes["raw"], 0x1001)
+        self.assertEqual(panes["left"], 0x10)
+        self.assertEqual(panes["labels"]["left"], "DisplayPort")
+        self.assertFalse(data.get("paneSourcesLive"))
+        self.assertTrue(data.get("paneSourcesEstimated"))
+
+    def test_qml_audit_contracts(self) -> None:
+        service = (ROOT / "Service.qml").read_text(encoding="utf-8")
+        popup = (ROOT / "ui" / "PopupBody.qml").read_text(encoding="utf-8")
+        self.assertIn("property bool mutating", service)
+        self.assertIn("property bool polling", service)
+        self.assertIn("syncBusyFlags", service)
+        self.assertIn("mutateAttempt", service)
+        self.assertIn("interval: 600", service)
+        self.assertIn('errCode === "busy"', service)
+        self.assertIn("hasGoodStatus", service)
+        self.assertIn("controlsEnabled: !!(service && !service.mutating)", popup)
+        self.assertNotIn("controlsEnabled: !!(service && !service.busy)", popup)
+        self.assertIn("colorHintVisible", popup)
+        self.assertIn("last set", popup)
+        apply_bus = popup.split("function applyBus", 1)[-1].split("function nudgeColor", 1)[0]
+        self.assertNotIn("n > 0", apply_bus)
+        self.assertIn("persistBus(n)", apply_bus)
+
+    def test_parse_live_ddcutil_terse_cnc_and_snc(self) -> None:
+        cases = (
+            (0xF8, "VCP F8 CNC x00 x11 x00 x01", 0x0001, 0x0011),
+            (0xF9, "VCP F9 CNC x00 x05 x00 x00", 0x0000, 0x0005),
+            (0xFA, "VCP FA CNC x00 x33 x00 xfd", 0x00FD, 0x0033),
+            (0xE2, "VCP E2 CNC x00 x7f x39 x01", 0x3901, 0x007F),
+            (0xE3, "VCP E3 CNC x51 x51 x10 x01", 0x1001, 0x5151),
+            (0xE8, "VCP E8 CNC x00 x02 x00 x00", 0x0000, 0x0002),
+            (0x60, "VCP 60 SNC x0f", 0x0F, 0),
+        )
+        for code, line, current, maximum in cases:
+            parsed = CTL_MOD.parse_getvcp(line, code)
+            self.assertEqual(parsed, (current, maximum), line)
+            parsed_0x = CTL_MOD.parse_getvcp(line.replace(" x", " 0x"), code)
+            self.assertEqual(parsed_0x, (current, maximum), f"0x-prefixed {line}")
+
+        # Generic terse must keep working for C / SNC forms.
+        self.assertEqual(CTL_MOD.parse_getvcp("VCP E2 C 14593 127", 0xE2), (14593, 127))
+        self.assertEqual(CTL_MOD.parse_getvcp("VCP 60 SNC x0f", 0x60), (0x0F, 0))
+
+        # Partial / malformed CNC must not silently return mh as current.
+        self.assertIsNone(CTL_MOD.parse_getvcp("VCP F8 CNC x00 x11", 0xF8))
+        self.assertIsNone(CTL_MOD.parse_getvcp("VCP F8 CNC x00 x11 x00", 0xF8))
+        self.assertIsNone(CTL_MOD.parse_getvcp("VCP E2 CNC x00 x7f", 0xE2))
+        self.assertNotEqual(CTL_MOD.parse_getvcp("VCP F8 CNC x00 x11 x00 x01", 0xF8), (0x00, 0x11))
+
+    def test_status_live_terse_and_fa_sentinel(self) -> None:
+        proc = self.run_ctl("status", "--json", extra_env={"MOCK_DDCUTIL_TERSE": "live"}, check=True)
+        data = self.json_out(proc)
+        self.assertEqual(data["layout"]["raw"], 0x3901)
+        self.assertEqual(data["layout"]["family"], "2pbp")
+        self.assertEqual(data["layout"]["label"], "2-way PBP")
+        self.assertEqual(data["paneSources"]["raw"], 0x1001)
+        self.assertEqual(data["paneSources"].get("marker"), "2pbp")
+        self.assertEqual(data["audio"]["raw"], 0)
+        self.assertEqual(data["input"]["raw"], 0x0F)
+        lighting = data["lighting"]
+        self.assertEqual(lighting["power"], 1)
+        self.assertEqual(lighting["powerLabel"], "Manual")
+        self.assertEqual(lighting["effect"], 0)
+        self.assertEqual(lighting["effectLabel"], "Aurora")
+        self.assertIsNone(lighting["color"])
+        self.assertFalse(lighting["colorApplicable"])
+
+        self.state.write_text(json.dumps({
+            "e2": 0x3900, "e3": 0x1000, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 3, "fa": 0xFD, "layout_cmd": 0x00,
+        }), encoding="utf-8")
+        proc = self.run_ctl("status", "--json", check=True)
+        lighting = self.json_out(proc)["lighting"]
+        self.assertEqual(lighting["effect"], 3)
+        self.assertIsNone(lighting["color"])
+        self.assertFalse(lighting["colorApplicable"])
+
+        self.state.write_text(json.dumps({
+            "e2": 0x3900, "e3": 0x1000, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 3, "fa": 52, "layout_cmd": 0x00,
+        }), encoding="utf-8")
+        proc = self.run_ctl("status", "--json", check=True)
+        lighting = self.json_out(proc)["lighting"]
+        self.assertIsNone(lighting["color"])
+        self.assertFalse(lighting["colorApplicable"])
+
+        self.state.write_text(json.dumps({
+            "e2": 0x3900, "e3": 0x1000, "e8": 0, "60": 0x0F,
+            "f8": 1, "f9": 3, "fa": 8, "layout_cmd": 0x00,
+        }), encoding="utf-8")
+        proc = self.run_ctl("status", "--json", check=True)
+        lighting = self.json_out(proc)["lighting"]
+        self.assertEqual(lighting["color"], 8)
+        self.assertTrue(lighting["colorApplicable"])
+
+    def test_detect_sam_73d3(self) -> None:
+        proc = self.run_ctl("detect", "--json", extra_env={"MOCK_DDCUTIL_DETECT": "sam73d3"}, check=True)
+        data = self.json_out(proc)
+        self.assertTrue(data["ok"])
+        mon = data["monitor"]
+        self.assertEqual(mon["bus"], 12)
+        self.assertEqual(mon["mfg"], "SAM")
+        self.assertEqual(mon["product"], 0x73D3)
+        self.assertEqual(mon["pnp"], "SAM73D3")
+        self.assertTrue(mon["is_g95nc"])
+
+        parsed = CTL_MOD.parse_detect(
+            "Display 1\n   I2C bus: /dev/i2c-12\n   Mfg id: SAM\n"
+            "   Model: Odyssey G95NC\n   Product code: 29651 (0x73d3)\n"
+            "   VCP version: 2.2\n"
+        )
+        self.assertEqual(parsed[0]["product"], 0x73D3)
+        self.assertEqual(parsed[0]["pnp"], "SAM73D3")
+        self.assertTrue(parsed[0]["is_g95nc"])
+        self.assertIn(0x73D3, CTL_MOD.G95NC_PRODUCTS)
+        self.assertIn("SAM73D3", CTL_MOD.G95NC_PNP)
+        pnp_only = CTL_MOD.is_g95nc({"mfg": "SAM", "pnp": "SAM73D3", "model": "", "product": None, "product_hex": ""})
+        self.assertTrue(pnp_only)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -20,8 +20,16 @@ Item {
 
   property int bus: 0
   property int pollSeconds: 12
+  property bool settingsSeen: false
+  property int settingsBus: 0
 
+  // busy stays true while any helper job is in flight. mutating is only
+  // writes (layout/input/lighting/config); polling is background status reads.
+  // The popover gates clicks on mutating so a 12s poll never drops a click.
   property bool busy: false
+  property bool mutating: false
+  property bool polling: false
+  property bool mutateRetrying: false
   property bool ready: false
   property string lastError: ""
   property string writeError: ""
@@ -41,16 +49,26 @@ Item {
 
   function applySettings(s) {
     function get(k, d) { return s && s[k] !== undefined && s[k] !== null ? s[k] : d }
-    var configured = Math.max(0, Number(get("bus", 0)) || 0)
-    // Widget setting 0 means auto-detect. Keep a popover-persisted bus unless
-    // the user explicitly set a non-zero override in plugin settings.
-    if (configured > 0) bus = configured
+    var rawBus = get("bus", 0)
+    var busText = String(rawBus === null || rawBus === undefined ? "" : rawBus).trim()
+    var nextBus = (busText === "" || busText === "0") ? 0 : Math.max(0, Number(busText) || 0)
+    // First settings apply with default 0 must not wipe a config-persisted
+    // override. A later change to 0 or "" clears the override and returns
+    // to auto-detect.
+    if (!root.settingsSeen) {
+      if (nextBus > 0) bus = nextBus
+    } else if (nextBus !== root.settingsBus) {
+      bus = nextBus
+    }
+    root.settingsBus = nextBus
+    root.settingsSeen = true
     pollSeconds = Math.max(4, Math.min(60, Number(get("pollSeconds", 12)) || 12))
     poll.interval = pollSeconds * 1000
   }
 
   function persistBus(n) {
-    bus = Math.max(0, Number(n) || 0)
+    var text = String(n === null || n === undefined ? "" : n).trim()
+    bus = (text === "" || text === "0") ? 0 : Math.max(0, Number(text) || 0)
     enqueue(["config", "--set-bus", String(bus), "--json"], function(code, out) {
       if (code !== 0) {
         try {
@@ -62,6 +80,7 @@ Item {
       }
       root.refresh()
     })
+    root.syncBusyFlags()
   }
 
   function ctlArgs(extra) {
@@ -73,8 +92,40 @@ Item {
     return args.concat(extra)
   }
 
+  function jobKind(args) {
+    var cmd = args && args.length ? String(args[0]) : ""
+    if (cmd === "layout" || cmd === "pane-input" || cmd === "input" || cmd === "audio" || cmd === "lighting")
+      return "mutating"
+    if (cmd === "config") {
+      var joined = args.join(" ")
+      if (joined.indexOf("--set-bus") >= 0 || joined.indexOf("--set-two-way") >= 0)
+        return "mutating"
+      return "polling"
+    }
+    if (cmd === "status" || cmd === "detect" || cmd === "diagnose")
+      return "polling"
+    return "polling"
+  }
+
+  function syncBusyFlags() {
+    var mut = !!root.mutateRetrying
+    var pol = false
+    function consider(job) {
+      if (!job) return
+      if (root.jobKind(job.args) === "mutating") mut = true
+      else pol = true
+    }
+    consider(root.current)
+    for (var i = 0; i < root.queue.length; i++)
+      consider(root.queue[i])
+    root.mutating = mut
+    root.polling = pol
+    root.busy = root.mutating || root.polling
+  }
+
   function enqueue(extra, onDone) {
     queue = queue.concat([{ args: extra, done: onDone || null }])
+    syncBusyFlags()
     pump()
   }
 
@@ -83,9 +134,9 @@ Item {
     if (runner.running) return
     current = queue[0]
     queue = queue.slice(1)
-    busy = true
     jobStarted = false
     finishing = false
+    syncBusyFlags()
     runner.command = root.ctlArgs(current.args)
     runner.running = true
     watchdog.interval = root.watchdogMs(current.args)
@@ -107,10 +158,11 @@ Item {
     startWatch.stop()
     var job = root.current
     root.current = null
-    root.busy = false
     root.jobStarted = false
+    root.syncBusyFlags()
     if (job && job.done) job.done(code, String(out || ""), String(err || ""))
     if (!job || !job.done) root.pendingAction = ""
+    root.syncBusyFlags()
     root.pump()
   }
 
@@ -132,22 +184,49 @@ Item {
     })
   }
 
+  function hasGoodStatus() {
+    return !!(root.status && root.status.layout && root.status.layout.family && root.status.layout.family !== "unknown")
+  }
+
   function applyStatus(code, out) {
     try {
       var parsed = JSON.parse(out)
-      if (parsed.ok === false && parsed.error) {
-        root.lastError = String(parsed.error)
-        root.ready = false
-      } else {
-        root.lastError = ""
-        root.ready = true
+      var errCode = String(parsed.code || parsed.error_code || "")
+      if (parsed.ok === false) {
+        // Transient busy during a background poll must not wipe the last
+        // good layout/lighting snapshot or flash an error banner.
+        if (errCode === "busy") {
+          root.pendingAction = ""
+          return
+        }
+        if (root.hasGoodStatus()) {
+          if (parsed.error) root.lastError = String(parsed.error)
+          if (parsed.diagnostics) root.diagnostics = parsed.diagnostics
+          root.pendingAction = ""
+          return
+        }
+        if (parsed.error) {
+          root.lastError = String(parsed.error)
+          root.ready = false
+        }
+        if (parsed.diagnostics) root.diagnostics = parsed.diagnostics
+        root.pendingAction = ""
+        return
       }
+      root.lastError = ""
+      root.ready = true
       var layout = parsed.layout || {}
       root.layoutFamily = String(layout.family || "unknown")
       root.layoutLabel = String(layout.label || "G95NC")
       root.barGlyph = glyphFor(root.layoutFamily)
       if (parsed.diagnostics) root.diagnostics = parsed.diagnostics
       parsed.paneSources = root.mergePaneSources(parsed.paneSources)
+      if (parsed.paneSources) {
+        parsed.paneSourcesLive = parsed.paneSources.live === true
+        parsed.paneSourcesEstimated = parsed.paneSources.estimated === true
+      }
+      if (parsed.lighting)
+        parsed.lighting = root.normalizeLighting(parsed.lighting)
       root.status = parsed
       if (parsed.lastTwoWay) root.lastTwoWay = String(parsed.lastTwoWay)
       if (layout.command === 0x03) root.lastTwoWay = "5050"
@@ -155,10 +234,32 @@ Item {
       else if (layout.command === 0x05) root.lastTwoWay = "uneven"
       root.pendingAction = ""
     } catch (e) {
-      root.lastError = out ? String(out).trim() : "Could not read G95NC status"
-      root.ready = false
+      if (!root.hasGoodStatus()) {
+        root.lastError = out ? String(out).trim() : "Could not read G95NC status"
+        root.ready = false
+      }
       root.pendingAction = ""
     }
+  }
+
+  function normalizeLighting(lighting) {
+    var next = ({})
+    var src = lighting || ({})
+    for (var key in src)
+      next[key] = src[key]
+    var power = next.power === null || next.power === undefined ? null : Number(next.power)
+    var effect = next.effect === null || next.effect === undefined ? null : Number(next.effect)
+    var rawColor = next.color
+    var colorNum = (rawColor === null || rawColor === undefined || rawColor === "") ? NaN : Number(rawColor)
+    // 0xFA returns 0xFD (253) while a multi-color effect such as Aurora is
+    // active. Any value outside 0–51 is treated as n/a so the popover never
+    // binds a bogus swatch or slider index.
+    var colorInRange = isFinite(colorNum) && colorNum >= 0 && colorNum <= 51 && colorNum !== 0xFD
+    var capableEffect = effect === 2 || effect === 3 || effect === 5
+    var applicable = power === 1 && capableEffect && colorInRange && next.colorApplicable !== false
+    next.colorApplicable = applicable
+    next.color = applicable ? colorNum : null
+    return next
   }
 
   function mergePaneSources(panes) {
@@ -171,7 +272,10 @@ Item {
       left: merged.left,
       middle: merged.middle,
       right: merged.right,
-      labels: nextLabels
+      labels: nextLabels,
+      marker: merged.marker,
+      live: merged.live === true,
+      estimated: merged.estimated === true
     }
     var names = ["left", "middle", "right"]
     for (var i = 0; i < names.length; i++) {
@@ -242,21 +346,35 @@ Item {
   function dismissWriteError() { writeError = "" }
 
   function mutate(args, onSuccess) {
-    if (busy && current && JSON.stringify(current.args) === JSON.stringify(args)) return
+    root.mutateAttempt(args, onSuccess, 0)
+  }
+
+  function mutateAttempt(args, onSuccess, attempt) {
+    if (attempt === 0 && current && JSON.stringify(current.args) === JSON.stringify(args)) return
     pendingAction = actionLabel(args)
     enqueue(args, function(code, out, err) {
+      var parsed = null
+      try { parsed = JSON.parse(out) } catch (e) { parsed = null }
+      var errCode = parsed ? String(parsed.code || parsed.error_code || "") : ""
+      if (code !== 0 && errCode === "busy" && attempt < 2) {
+        root.mutateRetrying = true
+        root.pendingAction = actionLabel(args)
+        root.syncBusyFlags()
+        mutateRetry.pending = { args: args, onSuccess: onSuccess, attempt: attempt + 1 }
+        mutateRetry.restart()
+        return
+      }
+      root.mutateRetrying = false
       if (code !== 0) {
-        try {
-          var parsed = JSON.parse(out)
+        if (parsed)
           root.writeError = String(parsed.error || err || "Command failed")
-        } catch (e) {
+        else
           root.writeError = String(err || out || "Command failed").trim()
-        }
         root.pendingAction = ""
       } else {
         root.writeError = ""
         try {
-          var okParsed = JSON.parse(out)
+          var okParsed = parsed || JSON.parse(out)
           if (okParsed.lastTwoWay) root.lastTwoWay = String(okParsed.lastTwoWay)
           if (okParsed.paneSources) {
             var src = okParsed.paneSources
@@ -267,6 +385,7 @@ Item {
         } catch (e2) {}
         if (onSuccess) onSuccess()
       }
+      root.syncBusyFlags()
       root.refresh()
     })
   }
@@ -321,12 +440,28 @@ Item {
   }
 
   Timer {
+    id: mutateRetry
+    interval: 600
+    repeat: false
+    property var pending: null
+    onTriggered: {
+      var job = mutateRetry.pending
+      mutateRetry.pending = null
+      if (job) root.mutateAttempt(job.args, job.onSuccess, job.attempt)
+      else {
+        root.mutateRetrying = false
+        root.syncBusyFlags()
+      }
+    }
+  }
+
+  Timer {
     id: poll
     interval: root.pollSeconds * 1000
     repeat: true
     running: true
     triggeredOnStart: true
-    onTriggered: if (!root.busy) root.refresh()
+    onTriggered: if (!root.mutating && !root.polling) root.refresh()
   }
 
   IpcHandler {
